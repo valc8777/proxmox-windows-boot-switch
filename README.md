@@ -69,3 +69,7 @@ They use fake VMs, drives, cards and start entries, so they run on a Mac or any 
 - A normal Restart in Windows comes back to Windows. Use the pad to leave.
 - Tested on one PC: MSI X870E board, RTX 5080, Proxmox VE 9.1, Windows 11. The drive check has been tested with simulated drives, not with a real new one.
 - The Windows scripts have no automated tests.
+
+## License
+
+[MIT](LICENSE)
