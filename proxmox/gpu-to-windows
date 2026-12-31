@@ -1,0 +1,26 @@
+#!/bin/bash
+# Hand the RTX 5080 to the Windows gaming VM (202).
+#   gpu-to-windows             stop every other VM that maps the card, then start VM 202
+#   gpu-to-windows --dry-run   print the plan, change nothing
+set -eu
+# shellcheck source=gpu-handoff-lib
+. "${GPU_HANDOFF_LIB:-/usr/local/sbin/gpu-handoff-lib}"
+gpu_parse_args "$@"
+gpu_begin "$0" "$@"
+
+WINDOWS_VMID=202
+check_rental
+gpu_target_preflight "$WINDOWS_VMID" || exit "$GPU_EXIT_REFUSED"   # refuse before the Zomboid server is touched
+pz_mode_off   # leave PZ mode (CT 200 at 9 GB): Windows at 16 GB does not fit beside it. A 3 GB server keeps running.
+# Normal Windows is 16 GB (was 18 GB until 2026-11-23, so the on-demand Zomboid CT fits beside it). A running Windows is
+# restarted only to leave PZ mode (12 GB -> 16 GB); one running at any other size is left alone, as before.
+if is_running "$WINDOWS_VMID" && [ "$(qm config "$WINDOWS_VMID" --current 2>/dev/null | awk '/^memory:/ {print $2}')" = "$WINDOWS_PZ_MB" ]; then
+    ensure_vm_memory "$WINDOWS_VMID" "$WINDOWS_NORMAL_MB"
+else
+    set_target_memory "$WINDOWS_VMID" "$WINDOWS_NORMAL_MB"   # before anything is stopped, so a failure refuses cleanly
+fi
+release_gpu "$WINDOWS_VMID"
+stop_light_vms   # Home Assistant (205) and iCUE controller (208) stay off while gaming
+apply_memory_profile 204 1536
+start_vm "$WINDOWS_VMID"
+gpu_done "GPU switched to Windows."

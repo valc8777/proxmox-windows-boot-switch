@@ -1,0 +1,3 @@
+#!/bin/bash
+# Old name for gpu-to-atlas, kept because gpu-salad-schedule and older notes call it.
+exec /usr/local/sbin/gpu-to-atlas "$@"

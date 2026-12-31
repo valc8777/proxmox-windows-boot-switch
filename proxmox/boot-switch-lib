@@ -1,0 +1,245 @@
+# shellcheck shell=bash
+# Shared pieces for boot-to and boot-switch-start. Source it AFTER gpu-handoff-lib; do not run it.
+# Reasons: README.md and docs/.
+
+BS_DIR="${BS_DIR:-/var/lib/boot-switch}"
+BS_CONF="${BS_CONF:-/etc/boot-switch.env}"     # see boot-switch.env.example
+BS_RESTORE="$BS_DIR/restore"                   # guests to start again, one "qm ID" or "pct ID" per line, in start order
+BS_STATE="$BS_DIR/state"                       # "<phase> <epoch> <run id>": where the current or last switch is
+BS_JOURNAL="$BS_DIR/journal.jsonl"             # every step, for progress and timings
+BS_LAST_GUESTS="${BS_LAST_GUESTS:-105 102}"    # stopped one by one after all others: docker-main, then the backup server
+BS_STOP_TIMEOUT="${BS_STOP_TIMEOUT:-220}"      # seconds per guest; Salad needs most of it
+BS_RUN="${BS_RUN:-}"
+
+BS_LATE=""                                     # "qm ID" lines: asked to stop, but not gone yet when the switch was cancelled
+BS_UNSENT="$BS_DIR/unsent-alert"
+
+# Alerts go through ntfy on docker-main, which this switch stops and starts. Keep trying while it comes back.
+# If it never does, the text goes to the system log and is sent at the next Proxmox start.
+gpu_alert() {
+    local url try tries=12
+    url=$(sed -n 's/^GPU_ALERT_URL=//p' "$GPU_ALERT_ENV" 2>/dev/null | head -1 | tr -d "\"'")
+    [ -n "$url" ] || return 0
+    is_running "$MAIN_DOCKER_VMID" || tries=1
+    for try in $(seq 1 "$tries"); do
+        curl -fsS -m 5 -H "Title: Boot switch" -d "$1" "$url" >/dev/null 2>&1 && return 0
+        [ "$try" -eq "$tries" ] || sleep 15
+    done
+    logger -p user.crit -t boot-switch "$1" 2>/dev/null || true
+    printf '%s\n' "$1" >> "$BS_UNSENT" 2>/dev/null || true
+    return 0
+}
+
+bs_send_unsent() {
+    local text
+    [ -s "$BS_UNSENT" ] || return 0
+    text=$(sed 's/^\(From the last start: \)*//' "$BS_UNSENT"); rm -f "$BS_UNSENT"
+    gpu_alert "From the last start: $text"
+}
+
+# bs_step PHASE TEXT : say it, and in a real run also write it down (survives the restart).
+bs_step() {
+    local now text
+    if [ "$DRY_RUN" -eq 1 ]; then echo "[dry-run] $1: $2"; return 0; fi
+    echo "$2"
+    now=$(date +%s)
+    text=$(printf '%s' "$2" | tr '\n\t' '  ' | tr -d '"\\' | tr -cd '[:print:]')
+    printf '{"at":%s,"run":"%s","phase":"%s","text":"%s"}\n' "$now" "$BS_RUN" "$1" "$text" >> "$BS_JOURNAL"
+    printf '%s %s %s\n' "$1" "$now" "$BS_RUN" > "$BS_STATE.tmp" && mv "$BS_STATE.tmp" "$BS_STATE"
+}
+
+bs_host_stopping() { [ "$(systemctl is-system-running 2>/dev/null)" = stopping ]; }
+
+# ---- start entries in the motherboard ----
+
+bs_efi() { efibootmgr -v 2>/dev/null; }
+bs_efi_field() { bs_efi | sed -n "s/^$1: *//p" | head -1 | tr 'a-f' 'A-F'; }
+
+# "<partition GUID> <start file>" of a system: WIN, or any NAME with a line SYSTEM_NAME=<GUID> <start file>.
+bs_system() {
+    if [ "$1" = WIN ]; then sed -n 's/^WINDOWS_ESP_GUID=\(.*\)/\1 \\EFI\\Microsoft\\Boot\\bootmgfw.efi/p' "$BS_CONF" 2>/dev/null
+    else [[ "$1" =~ ^[A-Z0-9]{1,6}$ ]] && sed -n "s/^SYSTEM_$1=//p" "$BS_CONF" 2>/dev/null; fi | head -1 | tr -d "\"'\r" \
+        | grep -Ei '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12} +\\EFI\\[^ ].*\.efi *$'
+}
+
+bs_windows_lines() { bs_efi | grep -E '^Boot[0-9A-Fa-f]{4}\*' | grep -iF 'bootmgfw.efi'; }
+
+# Number of a system's start entry. Looked up every time, because Windows can renumber it. Duplicates on the same
+# partition start the same file, so the first one will do.
+bs_system_entry() {
+    local guid file
+    read -r guid file <<< "$(bs_system "$1")"
+    [ -n "$file" ] || return 1
+    bs_efi | grep -E '^Boot[0-9A-Fa-f]{4}\*' | grep -iF -- "$guid" | grep -iF -- "$file" | head -1 | cut -c5-8 | tr 'a-f' 'A-F' | grep .
+}
+
+# Prints why a system cannot start (drive gone, cloned, start file missing), or nothing.
+bs_system_missing() {
+    local guid file dev dir own="" there=1
+    read -r guid file <<< "$(bs_system "$1")"; guid=$(printf '%s' "$guid" | tr 'A-F' 'a-f')
+    dev="${BS_PARTS:-/dev/disk/by-partuuid}/$guid"
+    [ -e "$dev" ] || { echo "its start partition is not there. Was a drive removed, or did it fail?"; return; }
+    [ "$(lsblk -rno PARTUUID 2>/dev/null | grep -ixc -- "$guid")" -le 1 ] || { echo "two drives carry the same ID (a cloned drive?). Remove one."; return; }
+    dir=$(findmnt -nro TARGET -S "$(readlink -f "$dev")" 2>/dev/null | head -1)
+    if [ -z "$dir" ]; then
+        own=$(mktemp -d) || return
+        timeout 60 mount -o ro,noexec,nosuid,nodev "$dev" "$own" >/dev/null 2>&1 || { rmdir "$own"; echo "its start partition cannot be read."; return; }
+        dir="$own"
+    fi
+    [ -s "$dir/$(printf '%s' "$file" | sed 's/ *$//' | tr '\\' '/')" ] || there=0
+    [ -z "$own" ] || { umount "$own" >/dev/null 2>&1 || umount -l "$own" >/dev/null 2>&1; rmdir "$own" 2>/dev/null; }
+    [ "$there" -eq 1 ] || echo "its start file is missing."
+}
+
+bs_clear_next() {
+    [ -n "$(bs_efi_field BootNext)" ] || return 0
+    efibootmgr -q -N >/dev/null 2>&1
+    [ -z "$(bs_efi_field BootNext)" ]
+}
+
+# Make the entry that started this Proxmox the default. Writes only if something is wrong; reads the result back.
+bs_make_proxmox_default() {
+    local current order rest
+    current=$(bs_efi_field BootCurrent); order=$(bs_efi_field BootOrder)
+    [ -n "$current" ] && bs_efi | grep -qi "^Boot$current" || return 1
+    if bs_windows_lines | cut -c5-8 | grep -qix "$current"; then return 1; fi
+    [ "${order%%,*}" = "$current" ] && return 0
+    if [ "$DRY_RUN" -eq 1 ]; then echo "[dry-run] would make Proxmox (Boot$current) the default again; order is ${order:-empty}"; return 0; fi
+    rest=$(printf '%s' "$order" | tr ',' '\n' | grep -vx "$current" | tr '\n' ',' | sed 's/,$//')
+    efibootmgr -q -o "$current${rest:+,$rest}" >/dev/null 2>&1
+    order=$(bs_efi_field BootOrder)
+    [ "${order%%,*}" = "$current" ]
+}
+
+# ---- what was picked on the pad while Windows ran ----
+
+# The Windows script leaves "<seconds since 1970> <name>" on its own drive, which is opened read-only here. Sets BS_CHOICE
+# to the name if it is new and at most 30 minutes old, else fails. BS_REQUEST is the whole line, so that it never runs
+# twice; BS_WHY is what the owner should hear after a failure, if anything.
+bs_read_request() {
+    local guid dir now at
+    BS_REQUEST=""; BS_CHOICE=""; BS_ASLEEP=0
+    BS_WHY="WINDOWS_DATA_GUID is not set in $BS_CONF, so a choice made on the pad in Windows was not started."
+    guid=$(sed -n 's/^WINDOWS_DATA_GUID=//p' "$BS_CONF" 2>/dev/null | head -1 | tr -d "\"' " | tr 'A-F' 'a-f' \
+        | grep -E '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$') || return 1
+    BS_WHY=""; dir=$(mktemp -d) || return 1
+    if timeout 60 mount -t ntfs3 -o ro,noexec,nosuid,nodev "/dev/disk/by-partuuid/$guid" "$dir" >/dev/null 2>&1; then
+        BS_REQUEST=$(head -c 64 "$dir/Program Files/BootSwitch/request.txt" 2>/dev/null | tr -cd '0-9A-Z \n' | head -1)
+        # Fast Startup leaves Windows half asleep: its drive must then not be changed, and Windows skips its start-up tasks.
+        [ "$(head -c 4 "$dir/hiberfil.sys" 2>/dev/null | tr -d '\0' | tr 'a-z' 'A-Z')" != HIBR ] || BS_ASLEEP=1
+        umount "$dir" >/dev/null 2>&1 || umount -l "$dir" >/dev/null 2>&1
+    else
+        BS_WHY="The Windows drive could not be read, so a choice made on the pad in Windows was not started."
+    fi
+    rmdir "$dir" 2>/dev/null
+    [ -n "$BS_REQUEST" ] || return 1
+    [ "$BS_REQUEST" != "$(cat "$BS_DIR/last-request" 2>/dev/null)" ] || return 1
+    BS_WHY="The choice made on the pad in Windows could not be used, so nothing extra was started."
+    [[ "$BS_REQUEST" =~ ^[0-9]{10}\ [A-Z0-9]{1,8}$ ]] || return 1
+    BS_WHY="${BS_REQUEST#* } was picked on the pad in Windows too long ago, so it was not started."
+    at=${BS_REQUEST% *}; now=$(date +%s)
+    [ $(( now - at )) -le 1800 ] && [ $(( at - now )) -le 300 ] || return 1
+    BS_CHOICE=${BS_REQUEST#* }; BS_WHY=""
+}
+
+# The program for a choice: the same ones as on the pad in Proxmox, or another system from the settings.
+bs_choice_program() {
+    case "$1" in
+        ATLAS) echo gpu-to-atlas ;; SALAD) echo gpu-to-salad ;; PZ) echo gpu-to-pz ;;
+        WIN) return 1 ;;
+        *) bs_system "$1" >/dev/null && echo "boot-to $1" ;;
+    esac
+}
+
+# ---- guests ----
+
+bs_running() { # qm|pct ID
+    "$1" status "$2" 2>/dev/null | grep -q '^status: running$'
+}
+
+# Really gone. Between the two, a VM can be "shutdown": the guest has ended, its process has not, and it cannot be started yet.
+bs_stopped() { # qm|pct ID
+    "$1" status "$2" 2>/dev/null | grep -q '^status: stopped$'
+}
+
+# All running guests as "qm ID" / "pct ID". Fails if either list cannot be read: never mistake that for "none".
+bs_list_running() {
+    local vms cts
+    vms=$(qm list 2>/dev/null) && cts=$(pct list 2>/dev/null) || return 1
+    printf '%s\n' "$vms" | awk 'NR>1 && $3=="running" {print "qm", $1}'
+    printf '%s\n' "$cts" | awk 'NR>1 && $2=="running" {print "pct", $1}'
+}
+
+# Guests that are neither running nor stopped (paused, suspended...). They cannot be stopped cleanly or put back.
+# "qm list" can say running for a paused VM (it only looks for the process), so ask each VM itself.
+bs_list_odd() {
+    local id
+    { for id in $(qm list 2>/dev/null | awk 'NR>1 && $3!="stopped" {print $1}'); do bs_running qm "$id" || echo "$id"; done
+      pct list 2>/dev/null | awk 'NR>1 && $2!="running" && $2!="stopped" {print $1}'; } | tr '\n' ' '
+}
+
+# Clean stop only, never forced. A VM whose agent is silent gets the power-button signal instead.
+bs_stop_guest() { # qm|pct ID
+    local left=$(( BS_STOP_TIMEOUT / 5 ))
+    if [ "$1" = pct ] && [ "$2" = "$PZ_CTID" ]; then
+        pz_stop_ct
+    elif [ "$1" = pct ]; then
+        pct shutdown "$2" --timeout "$BS_STOP_TIMEOUT" || true
+    elif qm agent "$2" ping >/dev/null 2>&1 || ! qm config "$2" 2>/dev/null | grep -Eq '^agent: *(enabled=)?1'; then
+        qm shutdown "$2" --timeout "$BS_STOP_TIMEOUT" || true
+    else
+        printf 'system_powerdown\n' | qm monitor "$2" >/dev/null 2>&1 || true
+        while [ "$left" -gt 0 ] && ! bs_stopped "$@"; do sleep 5; left=$(( left - 1 )); done
+    fi
+    bs_stopped "$@"
+}
+
+# Would guest $1 $2 still fit? Only asked when something is running that was not running before the switch.
+bs_fits() {
+    local total sum="$HOST_OVERHEAD_MB" kind id
+    total="${PZ_MEMTOTAL_MB:-$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo 2>/dev/null)}"
+    [ -n "$total" ] || return 1
+    while read -r kind id; do sum=$(( sum + $(pz_cfg_mem "$kind" "$id") )); done <<< "$(bs_list_running)
+$1 $2"
+    [ "$sum" -le "$total" ]
+}
+
+# Start what the restore list names, then drop the list. Sets BS_MISSING to the guests that are not running.
+bs_start_saved() {
+    local kind id extra="" left=$(( BS_STOP_TIMEOUT / 5 )) waiting
+    BS_MISSING=""
+    [ -f "$BS_RESTORE" ] || return 0
+    while read -r kind id; do
+        [ -n "$id" ] && ! grep -qx "$kind $id" "$BS_RESTORE" && extra="$extra $id"
+    done <<< "$(bs_list_running)"
+    while read -r kind id <&3; do
+        case "$kind" in qm|pct) ;; *) continue ;; esac
+        if ! bs_running "$kind" "$id"; then
+            if [ "$DRY_RUN" -eq 1 ]; then echo "[dry-run] would start $kind $id"; continue; fi
+            if [ "$kind" = qm ] && ! gpu_vm_devices_ok "$id" >/dev/null; then
+                echo "Not starting $id: it would take a device that is not the graphics card. Run hardware-check."
+            elif [ -n "$extra" ] && ! bs_fits "$kind" "$id"; then
+                echo "Not starting $id: not enough memory beside$extra."
+            else
+                echo "Starting $id..."
+                "$kind" start "$id" || true
+            fi
+        fi
+    done 3< "$BS_RESTORE"
+    # A guest that was asked to stop can still do so now. Watch those, and start each one that does.
+    waiting="$BS_LATE"
+    while [ -n "$waiting" ] && [ "$left" -gt 0 ]; do
+        sleep 5; left=$(( left - 1 ))
+        while read -r kind id <&3; do
+            bs_stopped "$kind" "$id" || continue
+            echo "$id has stopped after all. Starting it..."
+            "$kind" start "$id" || true
+            waiting=$(printf '%s\n' "$waiting" | grep -vx "$kind $id")
+        done 3<<< "$waiting"
+    done
+    while read -r kind id <&3; do
+        case "$kind" in qm|pct) ;; *) continue ;; esac
+        [ "$DRY_RUN" -eq 1 ] || bs_running "$kind" "$id" || BS_MISSING="$BS_MISSING $id"
+    done 3< "$BS_RESTORE"
+    [ "$DRY_RUN" -eq 1 ] || rm -f "$BS_RESTORE"
+}

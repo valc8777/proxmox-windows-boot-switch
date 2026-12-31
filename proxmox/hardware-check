@@ -1,0 +1,248 @@
+#!/usr/bin/env python3
+"""Notice what a new, moved or missing drive or card has changed, and repair what is safe to repair.
+
+A new drive can move other devices to a new address (2026-12-30: the RTX 5080 went from 01:00 to 78:00, and 01:00 became
+two USB controllers). The card is therefore found by its maker and model, never by address.
+
+  hardware-check           report only, changes nothing
+  hardware-check --apply   also correct the card's address in stopped VMs, copy the start files, remember what is there now.
+                           Runs at every Proxmox start, before any guest (hardware-check.service). Messages for the owner go
+                           to the unsent-alert file, which boot-switch-start sends once the alert server is up.
+  hardware-check --rollback ID   after rolling VM ID back to an old snapshot: put the card's address of that day right
+
+At a start, only addresses are corrected where the card was found at the start before. An older address may have been
+chosen on purpose since, so that takes --rollback. Other devices for a VM: OTHER_DEVICES in /etc/boot-switch.env.
+See docs/adding-a-drive.md.
+"""
+import glob
+import hashlib
+import json
+import os
+import re
+import subprocess
+import sys
+import tarfile
+import time
+
+ENV = os.environ.get
+GPU_ID = ENV("GPU_ID", "10de:2c02")
+BS_DIR = ENV("BS_DIR", "/var/lib/boot-switch")
+CONF = ENV("BS_CONF", "/etc/boot-switch.env")
+ESP = ENV("BS_ESP", "/boot/efi")
+COPIES = ENV("BS_ESP_COPIES", "/var/backups/boot-switch")
+VM_CONFIGS = ENV("BS_VM_CONFIGS", "/etc/pve/qemu-server")
+STATE = os.path.join(BS_DIR, "hardware.json")
+KEEP_COPIES = 5
+OLD_SLOTS = ["01:00", "78:00"]      # where the card has been so far, for --rollback; later ones are added to the state file
+
+problems, news, notes = [], [], []
+
+
+def run(*cmd):
+    """Output of a command, or None if it failed."""
+    try:
+        done = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout if done.returncode == 0 else None
+
+
+def slot_of(address):
+    return re.sub(r"\.[0-7]$", "", re.sub(r"^0000:", "", address))
+
+
+def find_card():
+    out = run("lspci", "-Dn", "-d", GPU_ID)
+    slots = sorted({slot_of(line.split()[0]) for line in (out or "").splitlines() if line.strip()})
+    if len(slots) == 1:
+        return slots[0]
+    problems.append("The graphics card was not found. ATLAS, Salad and PZ cannot start." if not slots else
+                    "Two graphics cards of the same model (%s): check by hand which VM gets which." % ", ".join(slots))
+    return None
+
+
+def settings():
+    try:
+        return open(CONF).read()
+    except OSError:
+        return ""
+
+
+def allowed(address, others):
+    """True if everything at this address is in OTHER_DEVICES (maker:model, as lspci -n shows it)."""
+    ids = [line.split()[2] for line in (run("lspci", "-Dn", "-s", address) or "").splitlines() if len(line.split()) > 2]
+    return bool(ids) and all(i in others for i in ids)
+
+
+def check_vms(card, fixable, apply, only=None):
+    """fixable: the addresses that may be replaced by the card's. only: just this VM."""
+    others = " ".join(re.findall(r"^OTHER_DEVICES=(.*)", settings(), re.M)).replace('"', "").split()
+    listing = run("qm", "list")
+    if listing is None:
+        problems.append("The VMs could not be listed, so their hardware addresses were not checked.")
+        return
+    for line in listing.splitlines()[1:]:
+        if len(line.split()) < 3:
+            continue
+        vmid, status = line.split()[0], line.split()[2]
+        if only and vmid != only:
+            continue
+        fixed = 0
+        config = run("qm", "config", vmid)
+        if config is None:
+            problems.append("The settings of VM %s could not be read, so its hardware addresses were not checked." % vmid)
+            continue
+        for key, value in re.findall(r"^(hostpci\d+): *(\S+)", config, re.M):
+            address = value.split(",")[0]
+            slot = slot_of(address)
+            if slot == card or address.startswith("mapping="):
+                continue
+            if slot in fixable and re.fullmatch(r"(0000:)?[0-9a-f:]+(\.[01])?", address) and status == "stopped":
+                if apply and run("qm", "set", vmid, "--" + key, value.replace(slot, card, 1)) is None:
+                    problems.append("VM %s still has the graphics card's old address %s: it could not be changed." % (vmid, slot))
+                else:
+                    fixed += 1
+                continue
+            if allowed(address, others):
+                continue
+            name = ((run("lspci", "-s", address) or "").strip() or "nothing there").splitlines()[0]
+            problems.append("VM %s would take a device that is not the graphics card (%s: %s). Don't start it before this is fixed.%s" % (
+                vmid, address, name, " After a rollback: hardware-check --rollback %s." % vmid if slot in OLD_SLOTS else ""))
+        if fixed:
+            news.append("VM %s: graphics card address %s to %s." % (vmid, "corrected" if apply else "needs correcting", card))
+    for path in sorted(glob.glob(os.path.join(VM_CONFIGS, "*.conf"))):      # snapshots keep the addresses of their day
+        section = ""
+        for line in open(path, errors="replace"):
+            if line.startswith("["):
+                section = line.strip().strip("[]")
+            found = re.match(r"hostpci\d+: *([0-9a-f:.]+)", line)
+            if section and found and slot_of(found.group(1)) != card:
+                note = "VM %s, snapshot %s has old hardware addresses: after a rollback run hardware-check --rollback %s." % (os.path.basename(path)[:-5], section, os.path.basename(path)[:-5])
+                if note not in notes:
+                    notes.append(note)
+
+
+def describe(disk):
+    """What is on a drive, in the owner's words."""
+    kinds = [str(p.get("fstype") or "") for p in disk.get("children", [])] + [str(disk.get("fstype") or "")]
+    if "BitLocker" in kinds:
+        return "a locked (BitLocker) Windows drive"
+    if any(k.startswith(("LVM", "zfs")) for k in kinds):
+        return "holds Linux or Proxmox storage"
+    if "ntfs" in kinds:
+        return "holds Windows files"
+    return "has partitions" if disk.get("children") else "empty"
+
+
+def check_drives(before):
+    out = run("lsblk", "-J", "-o", "NAME,TYPE,TRAN,MODEL,SERIAL,SIZE,FSTYPE,PARTUUID")
+    try:
+        disks = json.loads(out)["blockdevices"]
+    except (TypeError, ValueError, KeyError):
+        problems.append("The drives could not be listed.")
+        return before
+    now, ids = {}, []
+    for disk in disks:
+        if disk.get("type") != "disk" or disk.get("tran") not in ("nvme", "sata", "sas", "ata"):
+            continue        # USB sticks come and go
+        name = "%s, %s" % (" ".join(str(disk.get("model") or "unknown drive").split()), disk.get("size"))
+        serial = str(disk.get("serial") or name)
+        now[serial] = name
+        ids += [p["partuuid"].lower() for p in disk.get("children", []) if p.get("partuuid")]
+        if before is not None and serial not in before:
+            news.append("New drive: %s (%s)." % (name, describe(disk)))
+    for serial, name in (before or {}).items():
+        if serial not in now:
+            problems.append("Drive missing: %s. If you did not remove it, it or its slot may have failed." % name)
+    if len(ids) != len(set(ids)):
+        problems.append("Two drives carry the same partition IDs (a cloned drive?). Remove one before switching systems.")
+    groups = (run("vgs", "--noheadings", "-o", "vg_name") or "").split()
+    for group in sorted({g for g in groups if groups.count(g) > 1}):
+        problems.append("Two drives hold a storage group named %s (an old Proxmox drive?). Remove one: Proxmox may start from the wrong one." % group)
+    return now
+
+
+def check_systems():
+    """Start entries that are not in the settings yet, as a line ready to paste."""
+    conf = settings().lower()
+    for line in (run("efibootmgr", "-v") or "").splitlines():
+        found = re.match(r"Boot[0-9A-Fa-f]{4}\* (.*?)\t.*?GPT,([0-9a-fA-F-]{36}).*?File\((\\EFI\\[^)]+)\)", line)
+        if not found or re.search(r"\\EFI\\(BOOT|proxmox)\\", found.group(3), re.I) or found.group(2).lower() in conf:
+            continue
+        notes.append('Another system can be added to %s: "%s" as  SYSTEM_NAME=%s %s' % (CONF, found.group(1), found.group(2), found.group(3)))
+
+
+def copy_start_files(last):
+    """Both systems start from this small partition. BCD and BOOTSTAT change at every Windows start, so they do not count."""
+    files = sorted(f for f in glob.glob(ESP + "/EFI/**", recursive=True) if os.path.isfile(f))
+    if not any(f.lower().endswith("/proxmox/grubx64.efi") for f in files):
+        problems.append("Proxmox's start files are missing from %s. Don't restart before this is fixed." % ESP)
+        return last
+    digest = hashlib.sha256()
+    for path in files:
+        if not os.path.basename(path).upper().startswith(("BCD", "BOOTSTAT")):
+            digest.update(path.encode() + b"\0" + hashlib.sha256(open(path, "rb").read()).digest())
+    if digest.hexdigest() == last and glob.glob(COPIES + "/start-files-*.tar.gz"):
+        return last
+    os.makedirs(COPIES, mode=0o700, exist_ok=True)
+    target = os.path.join(COPIES, "start-files-%s.tar.gz" % time.strftime("%Y%m%d-%H%M%S"))
+    with tarfile.open(target + ".tmp", "w:gz") as tar:
+        tar.add(os.path.join(ESP, "EFI"), "EFI")
+    with tarfile.open(target + ".tmp") as tar:          # read it back before an older copy goes
+        if sum(m.isfile() for m in tar) != len(files):
+            raise OSError("the copy is not complete")
+    os.replace(target + ".tmp", target)
+    older = sorted(f for f in glob.glob(COPIES + "/start-files-*.tar.gz") if f != target)      # not by name: the clock can be wrong
+    for old in older[:max(0, len(older) + 1 - KEEP_COPIES)]:
+        os.remove(old)
+    return digest.hexdigest()
+
+
+def main():
+    args = sys.argv[1:]
+    rollback = args[1] if len(args) == 2 and args[0] == "--rollback" and args[1].isdigit() else None
+    if args not in ([], ["--apply"]) and not rollback:
+        sys.exit("Usage: hardware-check [--apply | --rollback ID]")
+    apply = args == ["--apply"]
+    try:
+        state = json.load(open(STATE))
+    except (OSError, ValueError):
+        state = {}
+    known = state.get("slots", OLD_SLOTS)
+    card = find_card()
+    if rollback:
+        if card:
+            check_vms(card, known, True, rollback)
+        for line in problems + news or ["VM %s: nothing to correct." % rollback]:
+            print(line)
+        return 1 if problems else 0
+    if card:
+        if state.get("card") and state["card"] != card:
+            news.append("The graphics card moved from %s to %s." % (state["card"], card))
+        check_vms(card, [state.get("card")], apply)
+        state["card"] = card
+        state["slots"] = known + [card] * (card not in known)
+    state["drives"] = check_drives(state.get("drives"))
+    check_systems()
+    if apply:
+        try:
+            state["start_files"] = copy_start_files(state.get("start_files"))
+        except OSError as error:
+            problems.append("The start files could not be copied: %s." % error)
+        os.makedirs(BS_DIR, exist_ok=True)
+        with open(STATE + ".tmp", "w") as out:
+            json.dump(state, out, indent=1)
+        os.replace(STATE + ".tmp", STATE)
+        if problems or news:
+            with open(os.path.join(BS_DIR, "unsent-alert"), "a") as out:
+                out.write("Hardware check: %s\n" % " ".join(problems + news))
+    for title, lines in (("PROBLEM", problems), ("changed", news), ("note", notes)):
+        for line in lines:
+            print("%s: %s" % (title, line))
+    if not problems and not news:
+        print("Hardware check: nothing has changed.")
+    return 1 if problems else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

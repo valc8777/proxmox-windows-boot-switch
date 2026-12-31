@@ -1,0 +1,14 @@
+[Unit]
+Description=Notice new, moved or missing drives and cards, before any guest starts
+After=pve-cluster.service systemd-udev-settle.service local-fs.target
+Wants=systemd-udev-settle.service
+Before=pve-guests.service boot-switch-start.service
+
+[Service]
+Type=oneshot
+# The "-" and the time limit: a failure here must never keep Proxmox from starting its guests.
+ExecStart=-/usr/local/sbin/hardware-check --apply
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

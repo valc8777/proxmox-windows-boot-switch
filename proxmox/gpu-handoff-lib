@@ -1,0 +1,492 @@
+# shellcheck shell=bash
+# Shared pieces for gpu-to-atlas and gpu-to-windows. Source this file; do not run it.
+#
+# Every VM whose config maps the RTX 5080 (GPU_SLOT below) is found by reading the VM
+# configs, so a new GPU VM is covered without editing the commands. Stopping a VM
+# releases the card; the hostpci lines stay in every config, and no guest has onboot.
+
+# The card is found by maker and model, because a new drive can move it (01:00 became 78:00 on 2026-12-30).
+GPU_ID="${GPU_ID:-10de:2c02}"
+GPU_SLOT="${GPU_SLOT:-$(lspci -Dn -d "$GPU_ID" 2>/dev/null | head -1 | sed 's/^0000://; s/\.[0-7] .*//')}"
+GPU_SLOT="${GPU_SLOT:-not-found}"
+OWNER_FILE="${OWNER_FILE:-/var/lib/gpu-salad-schedule/previous-owner}"
+DOCKER_VMID=201          # ai-stack (Docker-Heavy), the ATLAS host
+REVENUE_VMID=206
+RENTAL_MARKER=/var/lib/revenue-rental/active
+DRY_RUN=0
+
+# One handoff at a time, whoever starts it (macro pad, phone page, 02:00 timer, a shell).
+# The lock lives in a parent flock process, never in a descriptor the started VMs could inherit.
+GPU_LOCK_FILE="${GPU_LOCK_FILE:-/run/lock/gpu-handoff.lock}"
+# Refusal and failure alerts: GPU_ALERT_URL=<ntfy topic url> in this root-only file (never in the repo).
+GPU_ALERT_ENV="${GPU_ALERT_ENV:-/etc/gpu-handoff/alert.env}"
+GPU_REASON=""
+# A refusal (lock held, active rental, a VM that will not stop) exits with this code so callers
+# (gpu-web, the pad) can tell it from a real failure, which exits with anything else non-zero.
+GPU_EXIT_REFUSED=3
+
+# Phone alert, only for refusals and failures (a handoff that works is silent). Never fatal.
+gpu_alert() {
+    local url
+    url=$(sed -n 's/^GPU_ALERT_URL=//p' "$GPU_ALERT_ENV" 2>/dev/null | head -1 | tr -d "\"'")
+    [ -n "$url" ] || return 0
+    curl -fsS -m 5 -H "Title: GPU handoff" -d "$1" "$url" >/dev/null 2>&1 || true
+}
+
+# Remember why a handoff is stopping, so the alert says it.
+gpu_refuse() {
+    GPU_REASON="$1"
+    echo "$1" >&2
+}
+
+gpu_parse_args() {
+    case "${1:-}" in
+        "") ;;
+        --dry-run) DRY_RUN=1 ;;
+        *) echo "Usage: $(basename "$0") [--dry-run]" >&2; exit 2 ;;
+    esac
+}
+
+# gpu_begin "$0" "$@" : call once, right after gpu_parse_args and before anything changes.
+# A real run takes the handoff lock by re-running itself under flock (non-blocking); a second
+# handoff is refused with an alert. A dry run takes no lock. Callers that already hold the lock
+# (gpu-salad-schedule) set GPU_HANDOFF_LOCK_HELD=1 so their gpu-to-* children do not deadlock.
+gpu_begin() {
+    local self="$1" rc; shift
+    if [ "$DRY_RUN" -eq 0 ] && [ -z "${GPU_HANDOFF_LOCK_HELD:-}" ]; then
+        mkdir -p "$(dirname "$GPU_LOCK_FILE")"
+        rc=0
+        GPU_HANDOFF_LOCK_HELD=1 flock --close --nonblock --conflict-exit-code 99 "$GPU_LOCK_FILE" "$self" "$@" || rc=$?
+        if [ "$rc" -eq 99 ]; then
+            echo "Refusing: another GPU handoff is already running." >&2
+            gpu_alert "$(basename "$self") refused: another GPU handoff is already running."
+            exit "$GPU_EXIT_REFUSED"
+        fi
+        exit "$rc"
+    fi
+    if [ "$DRY_RUN" -eq 0 ]; then
+        GPU_SELF=$(basename "$self")
+        trap 'rc=$?; if [ "$rc" -ne 0 ]; then gpu_alert "$GPU_SELF stopped (exit $rc): ${GPU_REASON:-see the host log}"; fi' EXIT
+    fi
+}
+
+is_running() {
+    qm status "$1" 2>/dev/null | grep -q '^status: running$'
+}
+
+# VM ids, other than the target, whose config maps any function of the 5080.
+gpu_holders() {
+    local target="$1" vmid
+    for vmid in $(qm list | awk 'NR>1 {print $1}'); do
+        [ "$vmid" = "$target" ] && continue
+        if qm config "$vmid" 2>/dev/null | grep -Eq "^hostpci[0-9]+: *(0000:)?${GPU_SLOT}(\.[0-7])?(,|\$)"; then
+            echo "$vmid"
+        fi
+        # A resource mapping hides the PCI address; flag it instead of silently missing it.
+        if qm config "$vmid" 2>/dev/null | grep -Eq '^hostpci[0-9]+: *mapping='; then
+            echo "WARNING: VM $vmid uses a hostpci resource mapping; check by hand whether it is the 5080." >&2
+        fi
+    done
+}
+
+# Would this VM take any device other than the 5080? An address from before a drive was added, or from an old snapshot,
+# can now belong to the USB controllers or the network card. Prints the first wrong address and fails.
+# Devices a VM may have on purpose: OTHER_DEVICES="<maker:model> ..." in /etc/boot-switch.env.
+gpu_vm_devices_ok() {
+    local config address id ids others
+    config=$(qm config "$1" 2>/dev/null) || { echo "(its settings cannot be read)"; return 1; }
+    others=$(sed -n 's/^OTHER_DEVICES=//p' "${BS_CONF:-/etc/boot-switch.env}" 2>/dev/null | tr -d '"' | tr '\n' ' ')
+    for address in $(printf '%s\n' "$config" | sed -n 's/^hostpci[0-9]*: *//p' | cut -d, -f1); do
+        case "$address" in mapping=*) continue ;; esac
+        address=${address#0000:}
+        [ "${address%.[0-7]}" != "$GPU_SLOT" ] || continue
+        ids=$(lspci -Dn -s "$address" 2>/dev/null | awk '{print $3}')
+        [ -n "$ids" ] || { echo "$address"; return 1; }
+        for id in $ids; do case " $others " in *" $id "*) ;; *) echo "$address"; return 1 ;; esac; done
+    done
+}
+
+# Refuse to interrupt an already-active paid rental on VM 206.
+check_rental() {
+    local rental_check
+    is_running "$REVENUE_VMID" || return 0
+    if qm agent "$REVENUE_VMID" ping >/dev/null 2>&1; then
+        rental_check=$(qm guest exec "$REVENUE_VMID" -- test -f "$RENTAL_MARKER" 2>/dev/null | grep -o '"exitcode" *: *[0-9]*' | grep -o '[0-9]*' || true)
+        if [ -z "$rental_check" ]; then
+            gpu_refuse "VM $REVENUE_VMID did not answer the rental check. Refusing; investigate manually."
+            exit "$GPU_EXIT_REFUSED"
+        fi
+        if [ "$rental_check" = "0" ]; then
+            gpu_refuse "Refusing: VM $REVENUE_VMID has an active paid rental. Not interrupting."
+            exit "$GPU_EXIT_REFUSED"
+        fi
+    else
+        gpu_refuse "VM $REVENUE_VMID is running but guest agent is unreachable -- cannot confirm rental state. Refusing; investigate manually."
+        exit "$GPU_EXIT_REFUSED"
+    fi
+}
+
+# Gaming (202), revenue (206) and Docker-Heavy (201) keep the long-standing behaviour:
+# clean shutdown, then force-stop if it hangs. Anything else (Salad 207, an unknown VM)
+# gets a clean shutdown only and the handoff stops rather than risk guest corruption.
+stop_holder() {
+    local vmid="$1" force_ok=0
+    case "$vmid" in
+        "$DOCKER_VMID"|202|"$REVENUE_VMID") force_ok=1 ;;
+    esac
+    if [ "$DRY_RUN" -eq 1 ]; then
+        if [ "$force_ok" -eq 1 ]; then
+            echo "[dry-run] would shut down VM $vmid (120s), then force-stop if it hangs"
+        else
+            echo "[dry-run] would shut down VM $vmid cleanly (up to 220s) and refuse to force-stop it"
+        fi
+        return 0
+    fi
+    echo "Stopping VM $vmid..."
+    local shutdown_timeout=120
+    [ "$force_ok" -eq 1 ] || shutdown_timeout=220   # Salad drains slowly; no force-stop, so wait longer
+    qm shutdown "$vmid" --timeout "$shutdown_timeout" || true
+    if [ "$force_ok" -eq 1 ]; then
+        sleep 5
+        if is_running "$vmid"; then qm stop "$vmid" || true; fi
+    elif is_running "$vmid"; then
+        gpu_refuse "VM $vmid did not stop cleanly; refusing to force-stop it."
+        return 1
+    fi
+}
+
+# True only if the newest PBS-Vault backup of VM $1 is provably younger than GPU_BACKUP_MAX_AGE_HOURS (default 12;
+# 0 turns the skip off). Any doubt (listing fails, no backup, odd data, clock skew) returns false, so the caller backs up
+# exactly as before. Sets GPU_BACKUP_AGE_SECONDS when it returns true.
+gpu_backup_is_fresh() {
+    local vmid="$1" max json age
+    max=$(( ${GPU_BACKUP_MAX_AGE_HOURS:-12} * 3600 ))
+    [ "$max" -gt 0 ] 2>/dev/null || return 1
+    json=$(timeout 30 pvesh get "/nodes/$(hostname)/storage/PBS-Vault/content" --vmid "$vmid" --content backup --output-format json 2>/dev/null) || return 1
+    age=$(python3 -c 'import json,sys,time
+try:
+    items=json.load(sys.stdin)
+    newest=max(int(i["ctime"]) for i in items if str(i.get("vmid"))==sys.argv[1] and i.get("ctime"))
+    age=int(time.time())-newest
+    print(age if age>=0 else "")
+except Exception:
+    pass' "$vmid" <<<"$json" 2>/dev/null) || return 1
+    [ -n "$age" ] && [ "$age" -ge 0 ] && [ "$age" -lt "$max" ] || return 1
+    GPU_BACKUP_AGE_SECONDS=$age
+    return 0
+}
+
+backup_docker_vm() {
+    if gpu_backup_is_fresh "$DOCKER_VMID"; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            echo "[dry-run] would skip the backup of VM $DOCKER_VMID: the newest PBS-Vault backup is $(( GPU_BACKUP_AGE_SECONDS / 60 )) minutes old (limit ${GPU_BACKUP_MAX_AGE_HOURS:-12} h)"
+        else
+            echo "Skipping the backup of Docker-Heavy $DOCKER_VMID: the newest PBS-Vault backup is $(( GPU_BACKUP_AGE_SECONDS / 60 )) minutes old (limit ${GPU_BACKUP_MAX_AGE_HOURS:-12} h)."
+        fi
+        return 0
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[dry-run] would back up VM $DOCKER_VMID to PBS-Vault first"
+        return 0
+    fi
+    echo "Backing up Docker-Heavy $DOCKER_VMID before GPU handoff..."
+    vzdump "$DOCKER_VMID" --storage PBS-Vault --mode snapshot \
+        --notes-template '{{guestname}}' --notification-mode notification-system
+}
+
+# Build the target's QEMU command without starting it. Missing disks/ISOs and invalid
+# config must refuse BEFORE stopping a healthy GPU owner. This is a readiness check,
+# not a guarantee that QEMU or the guest will subsequently start.
+gpu_target_preflight() {
+    local vmid="$1" error
+    is_running "$vmid" && return 0
+    if ! error=$(gpu_vm_devices_ok "$vmid"); then
+        gpu_refuse "Refusing: VM $vmid would take the device at $error, which is not the graphics card (now at $GPU_SLOT). Run hardware-check to see it."
+        return "$GPU_EXIT_REFUSED"
+    fi
+    if ! error=$(timeout 30 qm showcmd "$vmid" --pretty 2>&1 >/dev/null); then
+        gpu_refuse "Refusing: VM $vmid failed startup preflight; no VM was stopped: $error"
+        return "$GPU_EXIT_REFUSED"
+    fi
+}
+
+# Stop every running holder (206, then 201, then 202, then the rest), confirm none is left,
+# and drop the Salad restore target that this handoff has made stale.
+release_gpu() {
+    local target="$1" vmid holders running="" ordered="" first
+    gpu_target_preflight "$target" || exit "$GPU_EXIT_REFUSED"
+    [ -n "${PZ_MODE_KEEP:-}" ] || pz_mode_off
+    holders=$(gpu_holders "$target")
+    for vmid in $holders; do
+        is_running "$vmid" && running="$running $vmid"
+    done
+    echo "VMs that map the 5080 (besides $target): $(echo $holders)"
+    echo "Currently running among them: $(echo ${running:-none})"
+    for first in "$REVENUE_VMID" "$DOCKER_VMID" 202; do
+        case " $running " in *" $first "*) ordered="$ordered $first" ;; esac
+    done
+    for vmid in $running; do
+        case " $ordered " in *" $vmid "*) ;; *) ordered="$ordered $vmid" ;; esac
+    done
+    for vmid in $ordered; do
+        [ "$vmid" = "$DOCKER_VMID" ] && backup_docker_vm
+        stop_holder "$vmid" || exit "$GPU_EXIT_REFUSED"
+    done
+    if [ "$DRY_RUN" -eq 0 ]; then
+        for vmid in $holders; do
+            if is_running "$vmid"; then
+                gpu_refuse "VM $vmid still holds the 5080; not starting VM $target."
+                exit "$GPU_EXIT_REFUSED"
+            fi
+        done
+    fi
+    if [ -f "$OWNER_FILE" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+            echo "[dry-run] would remove stale Salad restore target $OWNER_FILE"
+        else
+            echo "Removing stale Salad restore target $OWNER_FILE."
+            rm -f "$OWNER_FILE"
+        fi
+    fi
+}
+
+# Change the memory of a VM that is NOT the handoff target. Never fatal and never force-stops:
+# a running VM is shut down cleanly, changed and started again; if it will not stop, or any qm
+# call fails, it keeps its old memory with a warning and the handoff carries on. (Before
+# 2026-11-14 a failure here aborted the handoff after the GPU holders were stopped, leaving the
+# card with nobody, and a VM that hung on shutdown was force-stopped.)
+set_vm_memory() {
+    local vmid="$1" target_memory="$2" target_balloon="$3"
+    local current_memory current_balloon was_running=0
+
+    current_memory=$(qm config "$vmid" 2>/dev/null | awk '/^memory:/ {print $2}') || true
+    current_balloon=$(qm config "$vmid" 2>/dev/null | awk '/^balloon:/ {print $2}') || true
+    current_balloon=${current_balloon:-0}
+    if [ -z "$current_memory" ]; then
+        echo "WARNING: could not read the config of VM $vmid; leaving its memory alone." >&2
+        return 0
+    fi
+
+    if [ "$current_memory" = "$target_memory" ] && [ "$current_balloon" = "$target_balloon" ]; then
+        return 0
+    fi
+
+    if is_running "$vmid"; then
+        was_running=1
+        echo "Stopping VM $vmid to change memory..."
+        qm shutdown "$vmid" --timeout 120 || true
+        sleep 5
+        if is_running "$vmid"; then
+            echo "WARNING: VM $vmid did not stop; leaving it running with ${current_memory} MB." >&2
+            return 0
+        fi
+    fi
+
+    echo "Setting VM $vmid memory to ${target_memory} MB..."
+    if ! qm set "$vmid" --memory "$target_memory" --balloon "$target_balloon"; then
+        echo "WARNING: could not set VM $vmid memory; it keeps ${current_memory} MB." >&2
+    fi
+
+    if [ "$was_running" -eq 1 ] && ! qm start "$vmid"; then
+        echo "WARNING: VM $vmid did not start again after its memory change; start it by hand." >&2
+    fi
+    return 0
+}
+
+# set_target_memory VMID MB : the handoff target's memory, set BEFORE release_gpu so a failure
+# refuses while every VM is still as it was. A target that is already running is left alone
+# (it already owns the card; the change would need a restart).
+set_target_memory() {
+    local vmid="$1" target_memory="$2" current_memory current_balloon
+    if is_running "$vmid"; then
+        echo "VM $vmid is already running; its memory is left as it is."
+        return 0
+    fi
+    current_memory=$(qm config "$vmid" 2>/dev/null | awk '/^memory:/ {print $2}') || true
+    current_balloon=$(qm config "$vmid" 2>/dev/null | awk '/^balloon:/ {print $2}') || true
+    if [ "$current_memory" = "$target_memory" ] && [ "${current_balloon:-0}" = 0 ]; then
+        return 0
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[dry-run] would set VM $vmid to $target_memory MB before stopping anything"
+        return 0
+    fi
+    echo "Setting VM $vmid memory to ${target_memory} MB..."
+    if ! qm set "$vmid" --memory "$target_memory" --balloon 0; then
+        gpu_refuse "Could not set VM $vmid memory to $target_memory MB; nothing was stopped."
+        exit "$GPU_EXIT_REFUSED"
+    fi
+}
+
+# apply_memory_profile VMID MB [VMID MB ...]  (balloon is always 0)
+apply_memory_profile() {
+    echo "Applying memory profile..."
+    while [ "$#" -ge 2 ]; do
+        if [ "$DRY_RUN" -eq 1 ]; then
+            echo "[dry-run] would set VM $1 to $2 MB if it differs"
+        else
+            set_vm_memory "$1" "$2" 0
+        fi
+        shift 2
+    done
+}
+
+# ---- Zomboid ("PZ mode") sizes, all in MB, in ONE place (2026-11-23, owner choice: Windows 12 GB + Zomboid 9 GB) ----
+# Normal mode: Windows 16 GB, CT 200 at 3 GB and stopped (pz-ctl.sh start runs it only when RAM allows).
+# PZ mode:     Windows 12 GB, CT 200 at 9 GB running, docker-main (VM 105) at 5 GB or less.
+PZ_MODE_KEEP=""   # gpu-to-pz sets this after sourcing; an inherited value is wiped here
+PZ_CTID=200
+PZ_CT_NORMAL_MB=3072
+PZ_CT_BIG_MB=9216
+WINDOWS_VMID=202
+WINDOWS_NORMAL_MB=16384
+WINDOWS_PZ_MB=12288
+MAIN_DOCKER_VMID=105      # docker-main (not the ATLAS VM 201, which DOCKER_VMID names above)
+MAIN_DOCKER_MAX_MB=5120   # PZ mode refuses unless docker-main is at or under this
+HOST_OVERHEAD_MB=2700     # kernel, Proxmox, QEMU overhead (measured about 2650 on 2026-11-23)
+PZ_SPARE_MB=1500          # RAM that must stay unallocated in PZ mode
+PZ_MEMTOTAL_MB="${PZ_MEMTOTAL_MB:-}"   # test hook; empty = read /proc/meminfo
+
+pz_ct_exists() { pct status "$PZ_CTID" >/dev/null 2>&1; }
+
+# Configured memory a guest runs with NOW (--current ignores a pending change that needs a restart); 512 if none is set
+# (the PVE default), 0 if the config cannot be read.
+pz_cfg_mem() { # qm|pct id
+    local out
+    out=$("$1" config "$2" --current 2>/dev/null) || { echo 0; return 0; }
+    echo "$out" | awk '/^memory:/ {print $2; found=1} END {if (!found) print 512}'
+}
+
+# Save the world, stop the Zomboid server, stop CT 200 and confirm it is stopped. Returns 1 (and says why through
+# gpu_refuse) if the server or the container will not stop; never resizes anything.
+pz_stop_ct() {
+    local st
+    st=$(pct status "$PZ_CTID" 2>/dev/null) || { gpu_refuse "Cannot read the status of CT $PZ_CTID."; return 1; }
+    echo "$st" | grep -q '^status: running$' || return 0
+    echo "Saving and stopping the Zomboid server (players are disconnected)..."
+    if pct exec "$PZ_CTID" -- systemctl is-active --quiet pz.service 2>/dev/null; then
+        timeout 150 pct exec "$PZ_CTID" -- systemctl stop pz.service || true
+        if pct exec "$PZ_CTID" -- systemctl is-active --quiet pz.service 2>/dev/null; then
+            gpu_refuse "The Zomboid server in CT $PZ_CTID will not stop; leaving CT $PZ_CTID as it is."
+            return 1
+        fi
+    fi
+    pct shutdown "$PZ_CTID" --timeout 90 || true
+    if pct status "$PZ_CTID" 2>/dev/null | grep -q '^status: running$'; then
+        gpu_refuse "CT $PZ_CTID did not stop; not changing its memory."
+        return 1
+    fi
+}
+
+# Leave PZ mode: only a CT that is NOT at its normal size is touched (a 3 GB server beside Windows 16 GB fits and keeps
+# running). It is saved, stopped and shrunk back to PZ_CT_NORMAL_MB; if it will not stop, refuse (exit 3) and shrink nothing.
+# Callers run it AFTER the checks that can refuse, so a refusal does not leave the server down.
+pz_mode_off() {
+    pz_ct_exists || return 0
+    local current
+    current=$(pz_cfg_mem pct "$PZ_CTID")
+    if [ "$current" -eq 0 ]; then
+        gpu_refuse "Cannot read the memory of CT $PZ_CTID; leaving it alone."
+        exit "$GPU_EXIT_REFUSED"
+    fi
+    [ "$current" -eq "$PZ_CT_NORMAL_MB" ] && return 0
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[dry-run] would save and stop the Zomboid server, stop CT $PZ_CTID and set it to $PZ_CT_NORMAL_MB MB (now $current)"
+        return 0
+    fi
+    pz_stop_ct || exit "$GPU_EXIT_REFUSED"
+    echo "Setting CT $PZ_CTID memory to $PZ_CT_NORMAL_MB MB..."
+    pct set "$PZ_CTID" --memory "$PZ_CT_NORMAL_MB" || { gpu_refuse "Could not set CT $PZ_CTID memory."; exit "$GPU_EXIT_REFUSED"; }
+}
+
+# Refuse (exit 3) before anything is stopped unless PZ mode fits: everything that stays running
+# (docker-main, the backup CT, any other guest except the ones this handoff stops) plus the two
+# new sizes must leave PZ_SPARE_MB of the host's RAM free.
+pz_budget_check() {
+    local total vmid ctid sum=0 m
+    total="$PZ_MEMTOTAL_MB"
+    [ -n "$total" ] || total=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
+    [[ "$total" =~ ^[0-9]+$ ]] || { gpu_refuse "Cannot read the host's RAM; refusing PZ mode."; exit "$GPU_EXIT_REFUSED"; }
+    m=$(pz_cfg_mem qm "$MAIN_DOCKER_VMID")
+    if ! [[ "$m" =~ ^[0-9]+$ ]] || [ "$m" -gt "$MAIN_DOCKER_MAX_MB" ] || [ "$m" -eq 0 ]; then
+        gpu_refuse "Refusing PZ mode: docker-main (VM $MAIN_DOCKER_VMID) is at ${m} MB; it must be at $MAIN_DOCKER_MAX_MB MB or less first."
+        exit "$GPU_EXIT_REFUSED"
+    fi
+    for vmid in $(qm list | awk 'NR>1 && $3=="running" {print $1}'); do
+        case "$vmid" in "$WINDOWS_VMID"|205|208) continue ;; esac          # replaced, or stopped by this handoff
+        case " $(gpu_holders "$WINDOWS_VMID" | tr '\n' ' ') " in *" $vmid "*) continue ;; esac   # other GPU VMs are stopped
+        sum=$(( sum + $(pz_cfg_mem qm "$vmid") ))
+    done
+    for ctid in $(pct list | awk 'NR>1 && $2=="running" {print $1}'); do
+        [ "$ctid" = "$PZ_CTID" ] && continue
+        sum=$(( sum + $(pz_cfg_mem pct "$ctid") ))
+    done
+    sum=$(( sum + WINDOWS_PZ_MB + PZ_CT_BIG_MB + HOST_OVERHEAD_MB ))
+    if [ $(( total - sum )) -lt "$PZ_SPARE_MB" ]; then
+        gpu_refuse "Refusing PZ mode: needs ${sum} MB of ${total} MB and would leave only $(( total - sum )) MB (need $PZ_SPARE_MB). Nothing was stopped."
+        exit "$GPU_EXIT_REFUSED"
+    fi
+    echo "PZ budget: ${sum} MB of ${total} MB, $(( total - sum )) MB left."
+}
+
+# Give VM $1 exactly $2 MB. A stopped VM is set before anything else is stopped (a failure refuses cleanly);
+# a running VM of a different size is shut down cleanly, changed and started again (set_vm_memory).
+ensure_vm_memory() {
+    local vmid="$1" mb="$2" current
+    if is_running "$vmid"; then
+        current=$(qm config "$vmid" --current 2>/dev/null | awk '/^memory:/ {print $2}') || true
+        [ "$current" = "$mb" ] && return 0
+        if [ "$DRY_RUN" -eq 1 ]; then
+            echo "[dry-run] would restart running VM $vmid to change its memory from ${current:-?} to $mb MB"
+        else
+            echo "VM $vmid runs at ${current:-?} MB; restarting it at $mb MB..."
+            set_vm_memory "$vmid" "$mb" 0
+        fi
+    else
+        set_target_memory "$vmid" "$mb"
+    fi
+}
+
+# Low-priority VMs that are not needed while the GPU is gaming/mining: Home Assistant (205)
+# and the iCUE screen controller (208). Windows (gpu-to-windows) and Salad (gpu-salad-schedule)
+# stop them to free host RAM; gpu-to-atlas starts 205 again. 208 is booted by hand only when
+# the iCUE screen needs changing.
+HA_VMID=205
+ICUE_VMID=208
+
+stop_light_vms() {
+    local vmid
+    for vmid in "$HA_VMID" "$ICUE_VMID"; do
+        if ! is_running "$vmid"; then
+            echo "VM $vmid is already stopped."
+        elif [ "$DRY_RUN" -eq 1 ]; then
+            echo "[dry-run] would shut down VM $vmid (120s), then force-stop if it hangs"
+        else
+            echo "Stopping VM $vmid to free host RAM..."
+            qm shutdown "$vmid" --timeout 120 || true
+            sleep 5
+            if is_running "$vmid"; then qm stop "$vmid" || true; fi
+        fi
+    done
+}
+
+# Final line: a real handoff reports success, a dry run says it changed nothing.
+gpu_done() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo "[dry-run] no changes made."
+    else
+        echo "$1"
+    fi
+}
+
+start_vm() {
+    local vmid="$1"
+    if is_running "$vmid"; then
+        echo "VM $vmid is already running."
+    elif [ "$DRY_RUN" -eq 1 ]; then
+        echo "[dry-run] would start VM $vmid"
+    else
+        echo "Starting VM $vmid..."
+        qm start "$vmid"
+    fi
+}

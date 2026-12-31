@@ -1,0 +1,80 @@
+#!/bin/bash
+# Runs once at every Proxmox start (boot-switch-start.service), after the guests that start by themselves.
+#   1. remove a leftover "Windows next" and make Proxmox the default again (a Windows update may have changed it)
+#   2. start the guests that were running before the switch to Windows
+#   3. start what was picked on the pad in Windows, if anything (ATLAS, SALAD, PZ)
+#   4. say so if the PC never reached Windows. It does not try again.
+#   boot-switch-start --dry-run   print what it would do, change nothing
+set -u
+# shellcheck source=gpu-handoff-lib
+. "${GPU_HANDOFF_LIB:-/usr/local/sbin/gpu-handoff-lib}" || exit 1
+# shellcheck source=boot-switch-lib
+. "${BOOT_SWITCH_LIB:-/usr/local/sbin/boot-switch-lib}" || exit 1
+gpu_parse_args "$@"
+
+# Wait for the handoff lock instead of refusing: this has to happen, just not beside another switch.
+if [ "$DRY_RUN" -eq 0 ] && [ -z "${GPU_HANDOFF_LOCK_HELD:-}" ]; then
+    mkdir -p "$(dirname "$GPU_LOCK_FILE")" "$BS_DIR"
+    rm -f "$BS_DIR/choice"         # left by a start that was cut off: too old to act on now
+    rc=0
+    GPU_HANDOFF_LOCK_HELD=1 flock --close --timeout 2400 --conflict-exit-code 99 "$GPU_LOCK_FILE" "$0" "$@" || rc=$?
+    [ "$rc" -ne 99 ] || gpu_alert "Proxmox started, but another switch kept running, so the start-up check did not run."
+    # Only now, because the handoff takes the same lock. In its own unit, so that the rest of the start does not wait.
+    if [ -f "$BS_DIR/choice" ]; then
+        read -r PROGRAM SYSTEM < "$BS_DIR/choice"; rm -f "$BS_DIR/choice"
+        [ -x "${BS_SBIN:-/usr/local/sbin}/$PROGRAM" ] && systemd-run --quiet --collect --no-block --unit=boot-switch-choice --description="Start what was picked in Windows" \
+            "${BS_SBIN:-/usr/local/sbin}/$PROGRAM" ${SYSTEM:+"$SYSTEM"} || gpu_alert "Proxmox started, but $PROGRAM could not be started."
+    fi
+    exit "$rc"
+fi
+
+read -r PHASE SINCE BS_RUN 2>/dev/null < "$BS_STATE" || { PHASE=none; SINCE=0; BS_RUN=""; }
+PROBLEMS=""
+problem() { PROBLEMS="$PROBLEMS $1"; bs_step starting "Problem: $1"; }
+
+# Seconds between asking for the restart and this start. Clock changes by Windows can make it negative.
+UPTIME=$(cut -d. -f1 "${PROC_DIR:-/proc}/uptime" 2>/dev/null || echo 0)
+GAP=$(( $(date +%s) - UPTIME - SINCE ))
+LEFTOVER=$(bs_efi_field BootNext)
+
+if [ -n "$LEFTOVER" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then echo "[dry-run] would remove the leftover one-time start entry Boot$LEFTOVER"
+    else bs_clear_next || problem "The leftover \"Windows next\" setting could not be removed; the next restart may go to Windows."; fi
+fi
+bs_make_proxmox_default || problem "Proxmox could not be made the default system; a restart may go to Windows."
+
+if [ "$PHASE" = restarting ]; then
+    if [ -n "$LEFTOVER" ]; then
+        problem "The motherboard ignored \"Windows next\" and started Proxmox again. Pick Windows by hand with F11."
+    elif [ "$GAP" -ge 0 ] && [ "$GAP" -lt "${BS_MIN_TRIP:-180}" ]; then
+        problem "Proxmox was back after $GAP seconds, too fast for a visit to Windows. The motherboard may have ignored \"Windows next\"."
+    fi
+fi
+
+if bs_read_request; then
+    if ! PROGRAM=$(bs_choice_program "$BS_CHOICE"); then problem "Unknown choice from the pad in Windows: $BS_CHOICE."
+    elif [ "$DRY_RUN" -eq 1 ]; then echo "[dry-run] would run $PROGRAM, picked on the pad in Windows"
+    else
+        bs_step starting "Picked on the pad in Windows: $BS_CHOICE."
+        # The VM that had the graphics card before must not start first: the handoff would have to stop it half started.
+        # Another system takes no card, so there everything comes back first and is remembered again.
+        if [ -f "$BS_RESTORE" ] && [ "${PROGRAM#boot-to }" = "$PROGRAM" ]; then
+            for id in $(gpu_holders none 2>/dev/null); do
+                { grep -vx "qm $id" "$BS_RESTORE" || true; } > "$BS_RESTORE.tmp"; mv "$BS_RESTORE.tmp" "$BS_RESTORE"
+            done
+        fi
+        echo "$PROGRAM" > "$BS_DIR/choice"
+    fi
+elif [ -n "$BS_WHY" ] && { [ -n "$BS_REQUEST" ] || [ "$PHASE" = restarting ]; }; then problem "$BS_WHY"; fi
+[ "$DRY_RUN" -eq 1 ] || [ -z "$BS_REQUEST" ] || printf '%s\n' "$BS_REQUEST" > "$BS_DIR/last-request"     # never twice
+[ "$BS_ASLEEP" -eq 0 ] || problem "Windows was not fully shut down (Fast Startup is on again). In Windows, as administrator: powercfg /hibernate off"
+
+if [ -f "$BS_RESTORE" ]; then
+    bs_step starting "Starting what was running before: $(awk '{print $2}' "$BS_RESTORE" | tr '\n' ' ')"
+    bs_start_saved
+    [ -z "$BS_MISSING" ] || problem "Not running again:$BS_MISSING."
+fi
+bs_step proxmox "Proxmox is ready."
+[ "$DRY_RUN" -eq 1 ] || bs_send_unsent
+[ "$DRY_RUN" -eq 1 ] || [ -z "$PROBLEMS" ] || gpu_alert "Proxmox started.$PROBLEMS"
+exit 0

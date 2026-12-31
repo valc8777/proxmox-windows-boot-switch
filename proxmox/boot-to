@@ -1,0 +1,188 @@
+#!/bin/bash
+# Stop every guest cleanly and restart this PC into another system, once. Proxmox stays the default system.
+#   boot-to NAME                 do it (exit 3 = refused or cancelled, everything put back). WIN is Windows;
+#                                others come from /etc/boot-switch.env (see boot-switch.env.example)
+#   boot-to NAME --dry-run       check everything and print the plan, change nothing
+#   boot-to NAME --skip-backup   do not back up first (for when the backup itself is what fails)
+# Never forces a guest off. See README.md.
+set -u
+# shellcheck source=gpu-handoff-lib
+. "${GPU_HANDOFF_LIB:-/usr/local/sbin/gpu-handoff-lib}" || exit 1
+# shellcheck source=boot-switch-lib
+. "${BOOT_SWITCH_LIB:-/usr/local/sbin/boot-switch-lib}" || exit 1
+
+SKIP_BACKUP=0; SYSTEM=""
+for arg in "$@"; do
+    case "$arg" in
+        --dry-run) DRY_RUN=1 ;;
+        --skip-backup) SKIP_BACKUP=1 ;;
+        -*) SYSTEM=""; break ;;
+        *) [ -z "$SYSTEM" ] || { SYSTEM=""; break; }; SYSTEM="$arg" ;;
+    esac
+done
+[[ "$SYSTEM" =~ ^[A-Z0-9]{1,6}$ ]] || { echo "Usage: $(basename "$0") NAME [--dry-run] [--skip-backup]" >&2; exit 2; }
+if [ "$SYSTEM" = WIN ]; then TITLE=Windows; else TITLE=$SYSTEM; fi
+
+# The web page kills its commands after 30 minutes, and a restart of its service would too. Work in a unit of our own,
+# so a switch is never cut off half way. Output goes to a file, never straight to the caller: writing to a caller that
+# has gone away leaves text behind in bash that then turns up in the checks below (found by test-boot-switch.sh).
+if [ "$DRY_RUN" -eq 0 ] && [ -z "${BOOT_SWITCH_LOG:-}" ]; then
+    LOG=$(mktemp) || { echo "Cannot create a log file." >&2; exit 1; }
+    systemd-run --quiet --collect --wait --description="Switch to $TITLE" --property=TimeoutStopSec=900 \
+        --setenv=BOOT_SWITCH_LOG="$LOG" "$(readlink -f "$0")" "$@"
+    rc=$?
+    [ -s "$LOG" ] || [ "$rc" -eq 0 ] || echo "The switch did not start (exit $rc). Nothing was changed."
+    cat "$LOG"; rm -f "$LOG"
+    exit "$rc"
+fi
+[ "$DRY_RUN" -eq 1 ] || exec >> "$BOOT_SWITCH_LOG" 2>&1
+gpu_begin "$0" "$@"
+
+refuse() { # nothing has been stopped yet
+    GPU_REASON="Not switching to $TITLE: $1"          # gpu_begin sends this as the alert
+    if [ -n "$BS_RUN" ]; then bs_step refused "$GPU_REASON"; else echo "$GPU_REASON" >&2; fi
+    exit "$GPU_EXIT_REFUSED"
+}
+
+# Prints what a restart would damage, or nothing. A job that cannot be checked counts as running. The list can still
+# show a job that has just ended, so a job only counts while its process is alive.
+host_busy() {
+    local json
+    json=$(timeout 30 pvesh get "/nodes/$(hostname)/tasks" --source active --output-format json 2>/dev/null) \
+        || { echo "cannot check for running Proxmox jobs."; return; }
+    python3 -c '
+import json, sys
+quiet = {"vncproxy", "vncshell", "termproxy", "spiceproxy", "spiceshell"}   # open consoles do not matter
+def alive(t):
+    if "pid" not in t or "pstart" not in t: return True
+    try: stat = open("%s/%s/stat" % (sys.argv[1], t["pid"])).read()
+    except FileNotFoundError: return False
+    return stat.rsplit(")", 1)[1].split()[19] == str(t["pstart"])
+busy = sorted({t["type"] for t in json.load(sys.stdin) if not t.get("endtime") and t["type"] not in quiet and alive(t)})
+if busy: print("Proxmox is busy (%s). Try again when it is done." % " ".join(busy))' "${PROC_DIR:-/proc}" \
+        <<< "$json" 2>/dev/null || echo "cannot read the list of running Proxmox jobs."
+    if pgrep -x 'apt-get|apt|dpkg' >/dev/null 2>&1; then echo "a system update is running."; fi
+}
+pbs_busy() { # prints why the backup server must not be stopped now, or nothing
+    local json busy
+    bs_running pct 102 || return 0
+    json=$(timeout 60 pct exec 102 -- proxmox-backup-manager task list --output-format json 2>/dev/null) \
+        || { echo "cannot check for running backup-server jobs."; return; }
+    busy=$(python3 -c '
+import json, sys
+print(" ".join(sorted({t["worker_type"] for t in json.load(sys.stdin) if not t.get("endtime")})))' \
+        <<< "$json" 2>/dev/null) || { echo "cannot read the list of running backup-server jobs."; return; }
+    [ -z "$busy" ] || echo "the backup server is busy ($busy). Try again when it is done."
+}
+
+# ---- 1. checks: nothing is changed until all of them pass ----
+# Before BS_RUN is set, so that this refusal does not overwrite the state boot-switch-start still has to read.
+if [ -f "$BS_RESTORE" ]; then refuse "the last switch is still being finished. Run boot-switch-start first."; fi
+if [ "$DRY_RUN" -eq 0 ]; then
+    mkdir -p "$BS_DIR" || refuse "cannot write to $BS_DIR."
+    BS_RUN="$(date +%s)-$$"
+fi
+if ! bs_system "$SYSTEM" >/dev/null; then
+    echo "Start entries on this PC:" >&2; bs_efi | grep '^Boot[0-9A-F]' | cut -c1-200 >&2
+    refuse "$TITLE is not set (or not valid) in $BS_CONF."
+fi
+ENTRY=$(bs_system_entry "$SYSTEM") || refuse "no active $TITLE start entry on the expected drive."
+bs_step checking "Checking ($TITLE is Boot$ENTRY)..."
+WHY=$(bs_system_missing "$SYSTEM"); [ -z "$WHY" ] || refuse "$WHY"
+WHY=$(check_rental 2>&1) || refuse "$WHY"
+WHY=$(host_busy); [ -z "$WHY" ] || refuse "$WHY"
+WHY=$(pbs_busy); [ -z "$WHY" ] || refuse "$WHY"
+ODD=$(bs_list_odd); [ -z "$ODD" ] || refuse "neither running nor stopped: $ODD(paused?). Start or stop it first."
+RUNNING=$(bs_list_running) || refuse "cannot list the running VMs."
+bs_make_proxmox_default || refuse "cannot make Proxmox the default system, so the way back is not safe."
+
+# Start order: the guests that stop last start first.
+START_ORDER=$(
+    for id in $(printf '%s\n' $BS_LAST_GUESTS | sed '1!G;h;$!d'); do printf '%s\n' "$RUNNING" | grep -E " $id\$"; done
+    printf '%s\n' "$RUNNING" | grep -vE " ($(echo $BS_LAST_GUESTS | tr ' ' '|'))\$"
+)
+bs_step checking "Running now: $(printf '%s\n' "$RUNNING" | awk '{print $2}' | tr '\n' ' ')"
+
+# From here on every way out goes through cancel, until the restart is on its way.
+cancel() {
+    local note=""
+    trap : TERM INT HUP          # not '': the guests started below would inherit that
+    wait          # guests still being stopped in the background: do not start anything beside them
+    if [ -n "${NEXT_SET:-}" ] && ! bs_clear_next; then note=" WARNING: the next restart may still go to $TITLE."; fi
+    if bs_host_stopping; then          # someone else is restarting the PC: boot-switch-start finishes the job
+        bs_step interrupted "Interrupted by a restart: $1"
+        exit "$GPU_EXIT_REFUSED"
+    fi
+    bs_step cancelling "Cancelling: $1"
+    BS_LATE=$(for id in ${ASKED:-}; do printf '%s\n' "$RUNNING" | grep -E " $id\$" | while read -r kind id; do bs_stopped "$kind" "$id" || echo "$kind $id"; done; done)
+    bs_start_saved
+    [ -z "${BS_MISSING:-}" ] || note="$note Not running again:$BS_MISSING."
+    GPU_REASON="Switch to $TITLE cancelled: $1$note"
+    bs_step cancelled "$GPU_REASON"
+    exit "$GPU_EXIT_REFUSED"
+}
+trap 'cancel "it was stopped from outside."' TERM INT HUP
+
+# ---- 2. backups, while everything still runs ----
+if [ "$SKIP_BACKUP" -eq 0 ]; then
+    for id in 101 103 105 204 205; do          # the guests of the 04:00 job
+        printf '%s\n' "$RUNNING" | grep -qE " $id\$" || continue
+        GPU_BACKUP_MAX_AGE_HOURS=20 gpu_backup_is_fresh "$id" && continue
+        bs_step backup "Backing up $id first (newest backup is over 20 hours old)..."
+        [ "$DRY_RUN" -eq 1 ] || vzdump "$id" --storage PBS-Vault --mode snapshot \
+            --notes-template '{{guestname}}' --notification-mode notification-system \
+            || cancel "the backup of $id failed. Nothing was stopped."
+    done
+    if is_running "$DOCKER_VMID"; then
+        bs_step backup "Checking the backup of ATLAS ($DOCKER_VMID)..."
+        backup_docker_vm || cancel "the backup of ATLAS failed. Nothing was stopped."
+    fi
+fi
+
+if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[dry-run] would stop, cleanly and never forced: $(printf '%s\n' "$RUNNING" | awk '{print $2}' | tr '\n' ' ')(last: $BS_LAST_GUESTS)"
+    echo "[dry-run] would remember them, set Boot$ENTRY for the next start only, and restart"
+    gpu_done ""
+    exit 0
+fi
+WHY=$(host_busy)$(pbs_busy); [ -z "$WHY" ] || cancel "$WHY"        # a job may have started during the backups
+
+# ---- 3. stop everything cleanly ----
+printf '%s\n' "$START_ORDER" | grep . > "$BS_RESTORE.tmp"; mv "$BS_RESTORE.tmp" "$BS_RESTORE" || cancel "cannot save the list of running VMs."
+bs_step stopping "Stopping everything cleanly..."
+ASKED=$(printf '%s\n' "$RUNNING" | awk '{print $2}' | grep -vxE "$(echo "$BS_LAST_GUESTS" | tr ' ' '|')" | tr '\n' ' ')
+while read -r kind id; do
+    case " $BS_LAST_GUESTS " in *" $id "*) continue ;; esac
+    [ -z "$id" ] || bs_stop_guest "$kind" "$id" < /dev/null &
+done <<< "$RUNNING"
+wait
+still_running() { # guests, except the ones that stop last
+    local list
+    list=$(bs_list_running) || { echo unknown; return; }
+    printf '%s\n' "$list" | awk 'NF {print $2}' | grep -vxE "$(echo "${1:-none}" | tr ' ' '|')" | tr '\n' ' '
+}
+LEFT=$(still_running "$BS_LAST_GUESTS")
+[ -z "$LEFT" ] || cancel "still running after $BS_STOP_TIMEOUT seconds: $LEFT(it may yet stop by itself)."
+for id in $BS_LAST_GUESTS; do
+    guest=$(printf '%s\n' "$RUNNING" | grep -E " $id\$") || continue
+    WHY=$(pbs_busy); [ -z "$WHY" ] || cancel "$WHY"
+    bs_step stopping "Stopping $id..."
+    ASKED="$ASKED $id"
+    # shellcheck disable=SC2086
+    bs_stop_guest $guest || cancel "$id did not stop."
+done
+LEFT=$(still_running)
+[ -z "$LEFT" ] || cancel "something started again meanwhile: $LEFT"
+
+# ---- 4. the other system, for the next start only, then restart ----
+WHY=$(host_busy); [ -z "$WHY" ] || cancel "$WHY"
+ENTRY=$(bs_system_entry "$SYSTEM") || cancel "the $TITLE start entry disappeared."
+NEXT_SET=1
+efibootmgr -q -n "$ENTRY" >/dev/null 2>&1
+[ "$(bs_efi_field BootNext)" = "$ENTRY" ] || cancel "the motherboard did not accept $TITLE as the next system."
+bs_step restarting "Restarting into $TITLE."
+trap 'exit 0' TERM INT HUP       # the restart itself ends this script
+sync
+systemctl reboot || cancel "the restart command failed."
+for _ in $(seq 1 60); do sleep 5; done
+bs_host_stopping || cancel "the PC did not restart within 5 minutes."

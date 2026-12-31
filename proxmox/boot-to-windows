@@ -1,0 +1,3 @@
+#!/bin/bash
+# The WIN button. Everything is in boot-to, which can also start other systems (settings: /etc/boot-switch.env).
+exec "$(dirname "$(readlink -f "$0")")/boot-to" WIN "$@"

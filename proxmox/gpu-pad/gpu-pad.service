@@ -1,0 +1,17 @@
+[Unit]
+Description=GPU macro pad listener (SayoDevice O3C)
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/gpu-pad/gpu_pad_daemon.py --config /etc/gpu-pad/config.json
+EnvironmentFile=-/etc/gpu-pad/env
+Restart=on-failure
+RestartSec=5
+StateDirectory=gpu-pad
+NoNewPrivileges=true
+# No PrivateTmp: the handoff scripts run vzdump, whose temp dir under /var/tmp must be visible to QEMU (found 2026-11-12).
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

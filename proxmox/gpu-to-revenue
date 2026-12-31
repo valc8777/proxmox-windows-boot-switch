@@ -1,0 +1,34 @@
+#!/bin/bash
+# Hand the RTX 5080 to the revenue VM (206). Rebuilt on gpu-handoff-lib 2026-11-14 (Phase 15):
+# the old host copy took no lock, never stopped Salad (207), so its `qm start 206` failed while Salad
+# held the card, and it set a stopped VM 201 to the 2048 MB that OOM-hung ATLAS on 2026-11-02.
+#   gpu-to-revenue             stop every other VM that maps the card, then start VM 206
+#   gpu-to-revenue --dry-run   print the plan, change nothing
+# Revenue pilot paused since 2026-11-12; kept working because gpu-salad-schedule stop and the
+# revenue watchdog call it.
+set -eu
+# shellcheck source=gpu-handoff-lib
+. "${GPU_HANDOFF_LIB:-/usr/local/sbin/gpu-handoff-lib}"
+gpu_parse_args "$@"
+gpu_begin "$0" "$@"
+
+if is_running "$REVENUE_VMID"; then
+    gpu_done "VM $REVENUE_VMID is already running; nothing to do."
+    exit 0
+fi
+set_target_memory "$REVENUE_VMID" 16384
+release_gpu "$REVENUE_VMID"
+apply_memory_profile 202 1536   # 201 is left at its own 12288 MB (gpu-to-atlas sets it anyway)
+start_vm "$REVENUE_VMID"
+
+if [ "$DRY_RUN" -eq 0 ]; then
+    echo "Waiting for guest agent..."
+    for _ in $(seq 1 30); do
+        qm agent "$REVENUE_VMID" ping >/dev/null 2>&1 && break
+        sleep 2
+    done
+    if ! qm guest exec "$REVENUE_VMID" -- nvidia-smi -L 2>/dev/null | grep -q 'GPU 0'; then
+        echo "WARNING: could not confirm GPU visibility inside VM $REVENUE_VMID via guest agent." >&2
+    fi
+fi
+gpu_done "GPU switched to Revenue VM."

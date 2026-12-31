@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 250" font-family="-apple-system,Segoe UI,Helvetica,Arial,sans-serif" font-size="14">
+<rect width="860" height="250" rx="12" fill="#ffffff"/>
+<defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 10 5 0 10z" fill="#57606a"/></marker></defs>
+<g text-anchor="middle">
+<rect x="20" y="75" width="130" height="100" rx="10" fill="#e57000"/><text x="85" y="121" fill="#fff" font-size="18" font-weight="600">Proxmox</text><text x="85" y="143" fill="#fff" font-size="12">servers</text>
+<rect x="710" y="75" width="130" height="100" rx="10" fill="#0067c0"/><text x="775" y="121" fill="#fff" font-size="18" font-weight="600">Windows</text><text x="775" y="143" fill="#fff" font-size="12">games</text>
+<g fill="#f6f8fa" stroke="#d0d7de"><rect x="190" y="30" width="140" height="56" rx="8"/><rect x="360" y="30" width="140" height="56" rx="8"/><rect x="530" y="30" width="140" height="56" rx="8"/><rect x="190" y="164" width="140" height="56" rx="8"/><rect x="360" y="164" width="140" height="56" rx="8"/><rect x="530" y="164" width="140" height="56" rx="8"/></g>
+<g fill="#1f2328"><text x="260" y="63">press WIN twice</text><text x="430" y="63">guests stop</text><text x="600" y="55">Windows, for the</text><text x="600" y="73">next start only</text><text x="600" y="197">press PROX twice</text><text x="430" y="197">countdown</text><text x="260" y="189">Proxmox next,</text><text x="260" y="207">guests return</text></g></g>
+<g stroke="#57606a" stroke-width="1.8" fill="none" marker-end="url(#a)"><path d="M85 75V58H186"/><path d="M330 58H356"/><path d="M500 58H526"/><path d="M670 58H775V71"/><path d="M775 175V192H674"/><path d="M530 192H504"/><path d="M360 192H334"/><path d="M190 192H85V179"/></g>
+</svg>

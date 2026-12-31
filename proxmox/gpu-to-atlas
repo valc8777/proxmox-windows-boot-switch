@@ -1,0 +1,19 @@
+#!/bin/bash
+# Hand the RTX 5080 to ai-stack (Docker-Heavy, VM 201), the ATLAS host.
+#   gpu-to-atlas             stop every other VM that maps the card, then start VM 201
+#   gpu-to-atlas --dry-run   print the plan, change nothing
+set -eu
+# shellcheck source=gpu-handoff-lib
+. "${GPU_HANDOFF_LIB:-/usr/local/sbin/gpu-handoff-lib}"
+gpu_parse_args "$@"
+gpu_begin "$0" "$@"
+
+check_rental
+# VM 201 is pinned (GPU passthrough), so its memory is fixed at start; 2048 MB OOM-hung it on 2026-11-02 and 8192 MB ran out of headroom the same night.
+# Set before anything is stopped, so a failure refuses with every VM as it was.
+set_target_memory "$DOCKER_VMID" 12288
+release_gpu "$DOCKER_VMID"
+apply_memory_profile 202 16384 204 2048 205 4096
+start_vm "$DOCKER_VMID"
+start_vm "$HA_VMID" || echo "WARNING: Home Assistant VM $HA_VMID did not start; start it by hand." >&2
+gpu_done "GPU switched to ai-stack (VM $DOCKER_VMID, ATLAS)."

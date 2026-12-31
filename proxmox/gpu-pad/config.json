@@ -1,0 +1,67 @@
+{
+  "device_name": "SayoDevice O3C",
+  "vendor_id": 32905,
+  "keys": {
+    "slots": [
+      "KEY_F13",
+      "KEY_F14",
+      "KEY_F15"
+    ],
+    "knob_left": "KEY_F16",
+    "knob_right": "KEY_F17"
+  },
+  "confirm_window_seconds": 3,
+  "cooldown_seconds": 30,
+  "run_timeout_seconds": 1800,
+  "state_path": "/var/lib/gpu-pad/state.json",
+  "lock_path": "/run/gpu-pad.lock",
+  "screen": {
+    "enabled": true,
+    "y": 40,
+    "x": [
+      4,
+      56,
+      108
+    ]
+  },
+  "allowed_programs": [
+    "/usr/local/sbin/boot-to-windows",
+    "/usr/local/sbin/gpu-to-atlas",
+    "/usr/local/sbin/gpu-to-salad",
+    "/usr/local/sbin/gpu-to-pz"
+  ],
+  "commands": [
+    {
+      "name": "GPU to Windows",
+      "argv": [
+        "/usr/local/sbin/boot-to-windows"
+      ],
+      "confirm": true,
+      "label": "WIN"
+    },
+    {
+      "name": "GPU to ATLAS",
+      "argv": [
+        "/usr/local/sbin/gpu-to-atlas"
+      ],
+      "confirm": true,
+      "label": "ATLAS"
+    },
+    {
+      "name": "GPU to Salad",
+      "argv": [
+        "/usr/local/sbin/gpu-to-salad"
+      ],
+      "confirm": true,
+      "label": "SALAD"
+    },
+    {
+      "name": "GPU to PZ",
+      "argv": [
+        "/usr/local/sbin/gpu-to-pz"
+      ],
+      "confirm": true,
+      "label": "PZ"
+    }
+  ]
+}

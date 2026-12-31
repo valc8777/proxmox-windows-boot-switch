@@ -1,0 +1,284 @@
+#!/bin/bash
+
+set -euo pipefail
+
+SALAD_VMID=207
+DOCKER_VMID=201
+WINDOWS_VMID=202
+REVENUE_VMID=206
+STATE_DIR="${GPU_STATE_DIR:-/var/lib/gpu-salad-schedule}"
+OWNER_FILE="$STATE_DIR/previous-owner"
+# Shared with gpu-to-atlas / gpu-to-windows (gpu-handoff-lib): one handoff at a time, whoever starts it.
+LOCK_FILE="${GPU_LOCK_FILE:-/run/lock/gpu-handoff.lock}"
+GPU_ALERT_ENV="${GPU_ALERT_ENV:-/etc/gpu-handoff/alert.env}"
+# ERROR lines are kept in a file because most of them are logged inside $(...) subshells.
+LAST_ERROR_FILE="${GPU_LAST_ERROR_FILE:-/run/gpu-salad-schedule.last-error}"
+RENTAL_MARKER=/var/lib/revenue-rental/active
+GPU_SBIN="${GPU_SBIN:-/usr/local/sbin}"
+# Same as gpu-handoff-lib: a refusal exits 3, a real failure anything else non-zero.
+GPU_EXIT_REFUSED=3
+
+log() {
+    printf '%s gpu-salad-schedule: %s\n' "$(date --iso-8601=seconds)" "$*"
+    case "$*" in ERROR*) printf '%s\n' "$*" > "$LAST_ERROR_FILE" 2>/dev/null || true ;; esac
+}
+
+# Phone alert, only for refusals and failures. Never fatal. Same file as gpu-handoff-lib.
+gpu_alert() {
+    local url
+    url=$(sed -n 's/^GPU_ALERT_URL=//p' "$GPU_ALERT_ENV" 2>/dev/null | head -1 | tr -d "\"'")
+    [ -n "$url" ] || return 0
+    curl -fsS -m 5 -H "Title: GPU handoff" -d "$1" "$url" >/dev/null 2>&1 || true
+}
+
+is_running() {
+    qm status "$1" 2>/dev/null | grep -q '^status: running$'
+}
+
+wait_stopped() {
+    local vmid="$1"
+    local i
+    for i in $(seq 1 24); do
+        if ! is_running "$vmid"; then
+            return 0
+        fi
+        sleep 5
+    done
+    return 1
+}
+
+shutdown_cleanly() {
+    local vmid="$1"
+    if ! is_running "$vmid"; then
+        return 0
+    fi
+
+    log "requesting clean shutdown of VM $vmid"
+    if qm agent "$vmid" ping >/dev/null 2>&1; then
+        qm shutdown "$vmid" --timeout 120
+    else
+        printf 'system_powerdown\n' | qm monitor "$vmid" >/dev/null
+    fi
+
+    if ! wait_stopped "$vmid"; then
+        log "ERROR: VM $vmid did not shut down cleanly; refusing to force-stop it"
+        return 1
+    fi
+    log "VM $vmid stopped cleanly"
+}
+
+assert_revenue_interruptible() {
+    local rental_check
+    if ! is_running "$REVENUE_VMID"; then
+        return 0
+    fi
+    if ! qm agent "$REVENUE_VMID" ping >/dev/null 2>&1; then
+        log "ERROR: VM $REVENUE_VMID is running but its agent is unreachable; rental state is unknown"
+        return 1
+    fi
+    rental_check=$(qm guest exec "$REVENUE_VMID" -- test -f "$RENTAL_MARKER" 2>/dev/null |
+        grep -o '"exitcode" *: *[0-9]*' | grep -o '[0-9]*' || true)
+    if [ "$rental_check" = "0" ]; then
+        log "ERROR: VM $REVENUE_VMID has an active paid rental; refusing to interrupt it"
+        return 1
+    fi
+}
+
+detect_owner() {
+    local owner=""
+    local vmid
+    for vmid in "$DOCKER_VMID" "$WINDOWS_VMID" "$REVENUE_VMID"; do
+        if is_running "$vmid"; then
+            if [ -n "$owner" ]; then
+                log "ERROR: multiple shared-GPU VMs are running ($owner and $vmid)"
+                return 1
+            fi
+            owner="$vmid"
+        fi
+    done
+    printf '%s\n' "${owner:-$DOCKER_VMID}"
+}
+
+save_owner() {
+    local owner="$1"
+    local tmp
+    mkdir -p "$STATE_DIR"
+    tmp=$(mktemp "$STATE_DIR/previous-owner.XXXXXX")
+    printf '%s\n' "$owner" >"$tmp"
+    chmod 600 "$tmp"
+    mv "$tmp" "$OWNER_FILE"
+}
+
+# True only if the newest PBS-Vault backup of VM $1 is provably younger than GPU_BACKUP_MAX_AGE_HOURS (default 12;
+# 0 turns the skip off). Any doubt (listing fails, no backup, odd data, clock skew) returns false, so the caller backs up
+# exactly as before. Sets GPU_BACKUP_AGE_SECONDS when it returns true.
+gpu_backup_is_fresh() {
+    local vmid="$1" max json age
+    max=$(( ${GPU_BACKUP_MAX_AGE_HOURS:-12} * 3600 ))
+    [ "$max" -gt 0 ] 2>/dev/null || return 1
+    json=$(timeout 30 pvesh get "/nodes/$(hostname)/storage/PBS-Vault/content" --vmid "$vmid" --content backup --output-format json 2>/dev/null) || return 1
+    age=$(python3 -c 'import json,sys,time
+try:
+    items=json.load(sys.stdin)
+    newest=max(int(i["ctime"]) for i in items if str(i.get("vmid"))==sys.argv[1] and i.get("ctime"))
+    age=int(time.time())-newest
+    print(age if age>=0 else "")
+except Exception:
+    pass' "$vmid" <<<"$json" 2>/dev/null) || return 1
+    [ -n "$age" ] && [ "$age" -ge 0 ] && [ "$age" -lt "$max" ] || return 1
+    GPU_BACKUP_AGE_SECONDS=$age
+    return 0
+}
+
+# Source in a subshell: the library's default variables must not overwrite the
+# scheduler's state directory, restore owner, or alert trap.
+preflight_target() {
+    local error
+    if ! error=$( ( . "${GPU_HANDOFF_LIB:-$GPU_SBIN/gpu-handoff-lib}"; gpu_target_preflight "$1" ) 2>&1); then
+        log "ERROR: $error"
+        exit "$GPU_EXIT_REFUSED"
+    fi
+}
+
+start_salad() {
+    local owner
+    if is_running "$SALAD_VMID"; then
+        log "VM $SALAD_VMID is already running; leaving it unchanged"
+        return 0
+    fi
+
+    preflight_target "$SALAD_VMID"
+    assert_revenue_interruptible || exit "$GPU_EXIT_REFUSED"
+    # PZ mode (CT 200 at 9 GB) does not fit beside Salad's 18 GB: save, stop and shrink it first (2026-11-23).
+    if [ -x "$GPU_SBIN/gpu-pz-off" ]; then
+        log "turning Zomboid PZ mode off before Salad starts"
+        "$GPU_SBIN/gpu-pz-off" || { log "ERROR: could not stop the Zomboid server; not starting Salad"; exit "$GPU_EXIT_REFUSED"; }
+    elif pct status 200 2>/dev/null | grep -q '^status: running$'; then
+        log "ERROR: CT 200 (Zomboid) is running but $GPU_SBIN/gpu-pz-off is missing; refusing to start Salad"
+        exit "$GPU_EXIT_REFUSED"
+    fi
+    owner=$(detect_owner)
+    save_owner "$owner"
+    log "recorded VM $owner as the manual restore target"
+
+    if [ "$owner" = "$DOCKER_VMID" ] && is_running "$DOCKER_VMID"; then
+        if gpu_backup_is_fresh "$DOCKER_VMID"; then
+            log "skipping the backup of VM $DOCKER_VMID: the newest PBS-Vault backup is $(( GPU_BACKUP_AGE_SECONDS / 60 )) minutes old (limit ${GPU_BACKUP_MAX_AGE_HOURS:-12} h)"
+        else
+            log "creating required incremental backup of VM $DOCKER_VMID before GPU handoff"
+            vzdump "$DOCKER_VMID" --storage PBS-Vault --mode snapshot \
+                --notes-template '{{guestname}}' --notification-mode notification-system
+        fi
+    fi
+
+    local owner_was_running=0 ha_was_running=0
+    is_running "$owner" && owner_was_running=1
+    is_running 205 && ha_was_running=1
+    shutdown_cleanly "$owner" || exit "$GPU_EXIT_REFUSED"
+    # Home Assistant (205) and the iCUE controller (208) are not needed during a Salad run.
+    for vmid in 205 208; do
+        shutdown_cleanly "$vmid" || log "WARNING: VM $vmid did not stop; continuing"
+    done
+    log "starting Salad VM $SALAD_VMID"
+    if qm start "$SALAD_VMID" && sleep 10 && is_running "$SALAD_VMID"; then
+        :
+    else
+        # The morning return acts only when Salad runs, so without this the owner stayed off all night.
+        if [ "$owner_was_running" -eq 1 ]; then
+            if hand_gpu_to "$owner"; then
+                rm -f "$OWNER_FILE"
+                log "ERROR: Salad VM $SALAD_VMID did not start; the GPU went back to VM $owner"
+            else
+                log "ERROR: Salad VM $SALAD_VMID did not start, and handing the GPU back to VM $owner failed too; nothing owns the GPU"
+            fi
+        else
+            [ "$ha_was_running" -eq 1 ] && { qm start 205 || log "WARNING: VM 205 did not start again"; }
+            log "ERROR: Salad VM $SALAD_VMID did not start; no VM had the GPU before, so none was started"
+        fi
+        return 1
+    fi
+    log "Salad run started; VM $SALAD_VMID will remain running until manually stopped"
+}
+
+# Run the gpu-to-* command for VM $1 (we hold the lock; the child sees GPU_HANDOFF_LOCK_HELD).
+hand_gpu_to() {
+    case "$1" in
+        "$DOCKER_VMID") "$GPU_SBIN/gpu-to-atlas" ;;
+        "$WINDOWS_VMID") "$GPU_SBIN/gpu-to-windows" ;;
+        "$REVENUE_VMID") "$GPU_SBIN/gpu-to-revenue" ;;
+        *) log "ERROR: no handoff command for VM $1"; return 1 ;;
+    esac
+}
+
+restore_owner() {
+    local owner="$DOCKER_VMID"
+    if [ -f "$OWNER_FILE" ]; then
+        owner=$(tr -d '[:space:]' <"$OWNER_FILE")
+    fi
+    case "$owner" in
+        "$DOCKER_VMID"|"$WINDOWS_VMID"|"$REVENUE_VMID") ;;
+        *)
+            log "ERROR: invalid saved restore target '$owner'"
+            return 1
+            ;;
+    esac
+
+    preflight_target "$owner"
+    shutdown_cleanly "$SALAD_VMID" || exit "$GPU_EXIT_REFUSED"
+    log "restoring shared GPU to VM $owner"
+    hand_gpu_to "$owner"
+    rm -f "$OWNER_FILE"
+    log "Salad run ended manually; VM $owner restored"
+}
+
+# Morning return (owner decision 2026-11-12): end Salad's night and hand the GPU to ATLAS, whoever had it before.
+# Only when Salad is actually running, so it can never take the GPU from a game or from ATLAS itself.
+morning_return() {
+    if ! is_running "$SALAD_VMID"; then
+        log "Salad is not running; leaving the GPU as it is"
+        return 0
+    fi
+    preflight_target "$DOCKER_VMID"
+    shutdown_cleanly "$SALAD_VMID" || exit "$GPU_EXIT_REFUSED"
+    log "morning return: handing the GPU to ATLAS (VM $DOCKER_VMID)"
+    "$GPU_SBIN/gpu-to-atlas"
+    rm -f "$OWNER_FILE"
+    log "morning return done; ATLAS (VM $DOCKER_VMID) has the GPU"
+}
+
+usage() {
+    echo "Usage: $0 start|stop|morning" >&2
+    exit 2
+}
+
+[ "$#" -ge 1 ] || usage
+if [ "$1" != "--locked" ]; then
+    [ "$#" -eq 1 ] || usage
+    # Keep the lock in the parent flock process and close its descriptor in
+    # this script. Otherwise a VM started below can inherit the descriptor and
+    # hold the lock for the entire life of its QEMU process.
+    mkdir -p "$(dirname "$LOCK_FILE")"
+    rc=0
+    flock --close --nonblock --conflict-exit-code 99 "$LOCK_FILE" "$0" --locked "$1" || rc=$?
+    if [ "$rc" -eq 99 ]; then
+        log "ERROR: another GPU handoff is already running"
+        gpu_alert "gpu-salad-schedule $1 refused: another GPU handoff is already running."
+        exit "$GPU_EXIT_REFUSED"
+    fi
+    exit "$rc"
+fi
+shift
+[ "$#" -eq 1 ] || usage
+
+# We hold the handoff lock here; tell the gpu-to-* scripts started below not to take it again.
+export GPU_HANDOFF_LOCK_HELD=1
+ACTION="$1"
+rm -f "$LAST_ERROR_FILE"
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then gpu_alert "gpu-salad-schedule $ACTION stopped (exit $rc): $(cat "$LAST_ERROR_FILE" 2>/dev/null || echo see the host log)"; fi' EXIT
+
+case "$1" in
+    start) start_salad ;;
+    stop) restore_owner ;;
+    morning) morning_return ;;
+    *) usage ;;
+esac

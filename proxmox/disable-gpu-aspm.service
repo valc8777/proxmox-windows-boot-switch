@@ -1,0 +1,15 @@
+[Unit]
+Description=Disable ASPM on RTX 5080 PCIe link before VMs start
+DefaultDependencies=no
+After=sysinit.target systemd-udev-settle.service local-fs.target
+Wants=systemd-udev-settle.service
+Before=pve-guests.service
+
+[Service]
+Type=oneshot
+# The card and the port it hangs on are looked up, because a new drive can move them.
+ExecStart=/bin/sh -c 'C=$(lspci -Dn -d 10de:2c02 | head -1 | cut -d" " -f1); [ -n "$C" ] || exit 0; P=$(basename "$(dirname "$(readlink -f "/sys/bus/pci/devices/$C")")"); for i in 1 2 3 4 5 6 7 8 9 10; do /usr/bin/setpci -s "$P" CAP_EXP+0x10.w=0000:0003; /usr/bin/setpci -s "$C" CAP_EXP+0x10.w=0000:0003; sleep 1; done'
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

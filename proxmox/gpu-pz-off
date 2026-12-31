@@ -1,0 +1,8 @@
+#!/bin/bash
+# Save and stop the Zomboid server, stop CT 200 and shrink it to its normal size (idempotent).
+# Used by gpu-salad-schedule, which has its own start path; the gpu-to-* scripts call the same function.
+set -eu
+# shellcheck source=gpu-handoff-lib
+. "${GPU_HANDOFF_LIB:-${GPU_SBIN:-/usr/local/sbin}/gpu-handoff-lib}"
+gpu_parse_args "$@"
+pz_mode_off

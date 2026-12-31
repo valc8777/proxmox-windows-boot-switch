@@ -1,0 +1,50 @@
+#!/bin/bash
+# "PZ mode": the RTX 5080 goes to Windows (VM 202) at a smaller size so the Zomboid server (CT 200) can run big.
+#   gpu-to-pz             check the RAM budget, stop every other GPU VM, set Windows to 12 GB, start it,
+#                         set CT 200 to 9 GB and start the server
+#   gpu-to-pz --dry-run   print the plan, change nothing
+# Back to normal: gpu-to-windows (Windows 16 GB, Zomboid stopped and shrunk). Every other gpu-to-* does the same shrink.
+# Sizes live in gpu-handoff-lib. Refuses (exit 3) unless docker-main (VM 105) is at 5120 MB or less.
+set -eu
+# shellcheck source=gpu-handoff-lib
+. "${GPU_HANDOFF_LIB:-/usr/local/sbin/gpu-handoff-lib}"
+gpu_parse_args "$@"
+gpu_begin "$0" "$@"
+
+PZ_MODE_KEEP=1   # release_gpu must not undo the mode this script builds
+check_rental
+pz_ct_exists || { gpu_refuse "CT $PZ_CTID (the Zomboid server) does not exist."; exit "$GPU_EXIT_REFUSED"; }
+pz_budget_check                                  # before anything is stopped
+ensure_vm_memory "$WINDOWS_VMID" "$WINDOWS_PZ_MB"
+release_gpu "$WINDOWS_VMID"
+stop_light_vms                                   # Home Assistant (205) and iCUE (208) stay off while gaming
+apply_memory_profile 204 1536
+start_vm "$WINDOWS_VMID"
+
+# Windows is up from here on: a Zomboid problem exits non-zero but never takes Windows down.
+if [ "$DRY_RUN" -eq 1 ]; then
+    echo "[dry-run] would set CT $PZ_CTID to $PZ_CT_BIG_MB MB, start it and wait for pz.service"
+    gpu_done "PZ mode (dry run)."
+    exit 0
+fi
+# Never grow the container unless Windows really is at its PZ size now (a failed or hung restart would leave 16 GB + 9 GB).
+if ! is_running "$WINDOWS_VMID" || [ "$(qm config "$WINDOWS_VMID" --current 2>/dev/null | awk '/^memory:/ {print $2}')" != "$WINDOWS_PZ_MB" ]; then
+    echo "Windows is not running at $WINDOWS_PZ_MB MB; leaving CT $PZ_CTID alone (no PZ mode)." >&2
+    exit 1
+fi
+if [ "$(pz_cfg_mem pct "$PZ_CTID")" -eq "$PZ_CT_BIG_MB" ] && pct exec "$PZ_CTID" -- systemctl is-active --quiet pz.service 2>/dev/null; then
+    gpu_done "Already in PZ mode: Windows at $WINDOWS_PZ_MB MB, Zomboid running at $PZ_CT_BIG_MB MB."
+    exit 0
+fi
+pz_stop_ct || { echo "Windows is up; Zomboid was not resized: ${GPU_REASON:-see the log}" >&2; exit 1; }   # resize only with the CT stopped
+pct set "$PZ_CTID" --memory "$PZ_CT_BIG_MB" || { echo "Could not set CT $PZ_CTID memory; Windows is up, Zomboid is not." >&2; exit 1; }
+pct start "$PZ_CTID" || { echo "CT $PZ_CTID did not start; Windows is up." >&2; exit 1; }
+for _ in $(seq 1 30); do
+    pct exec "$PZ_CTID" -- systemctl is-active --quiet pz.service 2>/dev/null && break
+    sleep 5
+done
+if ! pct exec "$PZ_CTID" -- systemctl is-active --quiet pz.service 2>/dev/null; then
+    echo "The Zomboid server did not come up; Windows is up. Check: pct exec $PZ_CTID -- journalctl -u pz.service -n 30" >&2
+    exit 1
+fi
+gpu_done "PZ mode: Windows at $WINDOWS_PZ_MB MB, Zomboid server running at $PZ_CT_BIG_MB MB."

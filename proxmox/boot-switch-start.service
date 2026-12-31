@@ -1,0 +1,13 @@
+[Unit]
+Description=Finish a Windows/Proxmox switch: repair the start order, start the guests that were running
+# pve-guests starts the guests that have onboot set; this adds the rest.
+After=pve-guests.service network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/boot-switch-start
+# No PrivateTmp and no read-only filesystem: it starts VMs.
+
+[Install]
+WantedBy=multi-user.target

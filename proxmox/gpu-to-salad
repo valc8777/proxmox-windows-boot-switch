@@ -1,0 +1,7 @@
+#!/bin/bash
+# Hand the RTX 5080 to the Salad VM (207): the same as the scheduled 02:00 start.
+# gpu-salad-schedule locks against a second handoff, records who owned the card, backs up
+# VM 201 if it was the owner, and never force-stops the owner it displaces.
+# To go back: `gpu-salad-schedule stop` (restores the recorded owner) or gpu-to-atlas / gpu-to-windows.
+[ "$#" -eq 0 ] || { echo "Usage: gpu-to-salad" >&2; exit 2; }
+exec /usr/local/sbin/gpu-salad-schedule start
