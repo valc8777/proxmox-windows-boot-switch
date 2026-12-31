@@ -1,6 +1,6 @@
 #!/bin/bash
 # Tests for gpu-to-atlas and gpu-to-windows against a fake qm. Touches no real VM.
-#   tools/proxmox/test-gpu-handoff.sh
+#   test-gpu-handoff.sh
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORK="$(mktemp -d)"

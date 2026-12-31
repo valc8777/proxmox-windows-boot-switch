@@ -1,6 +1,6 @@
 #!/bin/bash
 # Tests for boot-to-windows and boot-switch-start with fake VMs and a fake motherboard. Touches nothing real.
-#   tools/proxmox/test-boot-switch.sh
+#   test-boot-switch.sh
 # It proves the scripts' logic. It cannot prove that the real motherboard or real guests behave like the fakes.
 set -u
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

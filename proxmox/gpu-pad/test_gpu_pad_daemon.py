@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests for the GPU pad result alerts. Pure logic: no pad, no evdev, no network.
 
-Run: python3 -m unittest -v tools/proxmox/gpu-pad/test_gpu_pad_daemon.py
+Run: python3 -m unittest -v test_gpu_pad_daemon
 """
 import importlib.util
 import os
